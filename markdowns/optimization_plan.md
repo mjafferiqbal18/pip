@@ -83,6 +83,43 @@ self._failure_cache: LRUCache[Tuple[int, int], bool] = LRUCache(cap=1_000_000)
 - When checking cache, look for any entry with same `node_id` and `time <= current_time`
 - Frontier-based processing naturally maximizes cache hits (frontier N nodes encounter frontier N-1 nodes)
 
+**Cache Scope - What Nodes to Cache**:
+- **Only cache results for nodes in the subgraph** (nodes we're explicitly processing)
+- **Do NOT cache intermediate nodes** encountered during resolution that are not in our subgraph
+- **Rationale**: 
+  - When we process `node_id=x` (in subgraph), we start from x (least restrictive policy)
+  - If x fails at time t1, we cache `(x, t1)` → `False`
+  - During resolution of x, we may encounter intermediate node `b` (not in subgraph)
+  - We should NOT cache `(b, t1)` because b was resolved under restrictive constraints (as part of x's resolution)
+  - It's only safe to cache x because we started from x (least restrictive)
+- **Implementation**: Only cache when `node_id` is in the set of nodes being processed (subgraph nodes)
+
+**Cache Update Strategy**:
+- **Monotonicity-based eviction**: If `(x, t1)` is cached and we process `(x, t2)` where `t2 > t1`:
+  - If `(x, t2)` also fails, we can **evict `(x, t1)` and store `(x, t2)`**
+  - **Rationale**: Due to monotonicity, if x fails at t2 (more lenient), it will fail at t1 (more restrictive)
+  - The entry `(x, t2)` is more useful because it covers more cases (t <= t2 implies t <= t1)
+- **Cache lookup**: When checking if x fails at time t, look for any cached entry `(x, t_cached)` where `t <= t_cached`
+- **Data Structure for Time-Based Lookups**:
+  - **Structure**: `Dict[int, List[Tuple[int, bool]]]` where:
+    - Key: `node_id`
+    - Value: Sorted list of `(time, result)` tuples (sorted by time descending for easy lookup)
+  - **Lookup algorithm**:
+    ```python
+    def check_failure_cache(node_id: int, time: int) -> Optional[bool]:
+        if node_id not in cache:
+            return None
+        times = cache[node_id]  # sorted list of (time, result) tuples
+        # Find first entry where cached_time >= time (using bisect_left)
+        idx = bisect.bisect_left(times, (time, False), key=lambda x: x[0])
+        if idx < len(times):
+            return times[idx][1]  # Return cached result
+        return None
+    ```
+  - **Insertion**: Use `bisect.insort` to maintain sorted order
+  - **Alternative**: Use `sortedcontainers.SortedDict` for O(log n) operations
+  - **Memory**: Each node_id has at most O(number of distinct times) entries
+
 **Expected Impact**: 40-60% reduction in failed resolution attempts (higher with frontier-based processing)
 
 #### 1.2 Positive Success Memoization (Medium Impact)
@@ -90,9 +127,14 @@ self._failure_cache: LRUCache[Tuple[int, int], bool] = LRUCache(cap=1_000_000)
 
 **Implementation**:
 - **Cache Key**: `(node_id, time)` - simplified since all nodes share same root
-- **Cache Value**: `(True, depth, dependency_mapping, final_pymask)` where:
+- **Cache Value**: `(depth, dependency_mapping, final_pymask, dependency_tree)` where:
+  - `depth`: Depth to root (must be >= 0 - see "Handling depth=-1 Results" below)
   - `dependency_mapping`: `name_id -> node_id` for resolved dependencies
   - `final_pymask`: Final Python mask intersection after resolution (needed for validation)
+  - `dependency_tree`: Optional - full dependency tree structure (nodes and edges) for graph reconstruction
+    - Can be stored as `{"nodes": [...], "edges": [(parent_node_id, child_node_id), ...]}`
+    - Or just store enough info to reconstruct the graph (may be expensive)
+    - Alternative: Reconstruct graph from `dependency_mapping` (simpler but may lose some structure)
 - **Reuse Logic**:
   - If we've resolved `(x, t1)` successfully → cached result R1
   - And we encounter `x` during resolution of `(y, t2)` where `t2 >= t1`
@@ -113,15 +155,144 @@ self._failure_cache: LRUCache[Tuple[int, int], bool] = LRUCache(cap=1_000_000)
 **Cache Structure**:
 ```python
 # In ResolutionRunner (shared across all resolutions in subgraph)
-self._success_cache: LRUCache[Tuple[int, int], Tuple[bool, int, Dict[int, int], int]] = LRUCache(cap=500_000)
-# Key: (node_id, time)
-# Value: (True, depth, dependency_mapping, final_pymask)
+# Structure: Dict[node_id, List[Tuple[time, (depth, dependency_mapping, final_pymask, dependency_tree)]]]
+# Sorted by time for efficient lookup
+self._success_cache: Dict[int, List[Tuple[int, Tuple[int, Dict[int, int], int, Optional[Dict]]]]] = {}
+# Key: node_id
+# Value: Sorted list of (time, (depth, dependency_mapping, final_pymask, dependency_tree)) tuples
+# Note: Only cache entries where depth >= 0 (see "Handling depth=-1 Results" below)
 ```
+
+**Data Structure for Time-Based Lookups**:
+- **Structure**: Similar to failure cache - `Dict[int, List[Tuple[int, Result]]]`
+- **Lookup algorithm**:
+  ```python
+  def find_success_cache(node_id: int, time: int) -> Optional[Tuple[int, Dict, int, Optional[Dict]]]:
+      if node_id not in cache:
+          return None
+      entries = cache[node_id]  # sorted list of (time, (depth, deps, pymask, tree))
+      # Find entries where cached_time >= time (can reuse)
+      # Use bisect_left to find first valid entry
+      idx = bisect.bisect_left(entries, (time, None), key=lambda x: x[0])
+      if idx < len(entries):
+          # Return the most lenient (first) valid entry
+          return entries[idx][1]  # (depth, dependency_mapping, final_pymask, dependency_tree)
+      return None
+  ```
+- **Insertion**: Use `bisect.insort` to maintain sorted order by time
+- **Multiple entries**: Keep multiple time entries per node_id (as per cache update strategy)
 
 **Storage Considerations**:
 - Storing full dependency mappings can be expensive
-- Use LRU cache to limit memory usage
+- Use size limits per node_id (e.g., keep at most 5 time entries per node_id, evict oldest)
 - Consider compressing or using more efficient representations for large mappings
+- Alternative: Use LRU at the node_id level (evict entire node_id entries when cache is full)
+
+**Integration with Dependency Graph Building**:
+- **Challenge**: When reusing a cached result, we need to build a dependency graph compatible with resolvelib's `Result` structure
+- **Current flow**: `resolver.resolve()` returns `Result` with `mapping`, `graph`, `criteria`
+- **Cached data**: We have `dependency_mapping: name_id -> node_id`
+- **Solution**: Build a synthetic `Result` object from cached data:
+  ```python
+  # When reusing cached result R1 for (x, t2):
+  cached_depth, cached_deps, cached_pymask, cached_tree = R1
+  
+  # Build synthetic mapping
+  synthetic_mapping = {}
+  synthetic_mapping[start_name_id] = Candidate(node_id=x, name_id=start_name_id)
+  for name_id, dep_node_id in cached_deps.items():
+      dep_name_id = ctx.node_name_id[dep_node_id]
+      synthetic_mapping[name_id] = Candidate(node_id=dep_node_id, name_id=name_id)
+  
+  # Build synthetic graph (DirectedGraph)
+  synthetic_graph = DirectedGraph()
+  synthetic_graph.add(None, start_name_id)  # root requirement
+  
+  if cached_tree is not None:
+      # Use cached dependency tree structure (more accurate)
+      # cached_tree: {"nodes": [node_ids], "edges": [(parent_node_id, child_node_id), ...]}
+      node_id_to_name_id = {x: ctx.node_name_id[x] for x in cached_tree["nodes"]}
+      for parent_node_id, child_node_id in cached_tree["edges"]:
+          parent_name_id = node_id_to_name_id.get(parent_node_id)
+          child_name_id = node_id_to_name_id.get(child_node_id)
+          if parent_name_id is not None and child_name_id is not None:
+              synthetic_graph.add(parent_name_id, child_name_id)
+  else:
+      # Fallback: Reconstruct from dependency_mapping (simpler but less accurate)
+      # Only direct dependencies (no transitive edges)
+      for name_id, dep_node_id in cached_deps.items():
+          synthetic_graph.add(start_name_id, name_id)  # start depends on dep
+  
+  # Build synthetic criteria (simplified - may need more detail)
+  synthetic_criteria = {}
+  
+  # Create synthetic Result
+  synthetic_result = Result(
+      mapping=synthetic_mapping,
+      graph=synthetic_graph,
+      criteria=synthetic_criteria
+  )
+  
+  # Compute depth from synthetic graph
+  depth = _compute_depth(synthetic_mapping, synthetic_graph, x, root_id)
+  ```
+- **Alternative**: Store full `Result` structure in cache (larger memory footprint)
+- **Validation**: After building synthetic result, validate:
+  - All dependencies are still valid at t2 (time check)
+  - Python mask compatibility
+  - No conflicts with current resolution state
+- **Fallback**: If validation fails or depth computation fails, do full resolution
+- **When to store dependency_tree**:
+  - **Option 1**: Always store (more memory, but accurate graph reconstruction)
+  - **Option 2**: Only store when `debug=True` (saves memory, but may need to reconstruct)
+  - **Option 3**: Store simplified version (just direct edges, not full transitive closure)
+  - **Recommendation**: Start with Option 3 (simplified), measure impact, upgrade if needed
+
+**Cache Update Strategy**:
+- **Case 1: `t2 >= t1` (more lenient constraints)**: 
+  - If `(x, t1)` is cached and we need to check `(x, t2)` where `t2 >= t1`:
+    - Try cached result first (incremental validation approach)
+    - If validation fails, do full resolution
+    - **Do NOT evict `(x, t1)`** - keep both entries
+    - **Rationale**: `(x, t1)` may be useful for cases where t3>= t1, but t3<=t2 (i.e. we cant try t2's result for t3 since t3 is more restrictive than t2, but we can try t1's result for t3 since t1 is more restrictive than t3.)
+- **Case 2: `t2 < t1` (stricter constraints)**:
+  - If `(x, t1)` is cached and we need to check `(x, t2)` where `t2 < t1`:
+    - Cannot reuse `(x, t1)` directly (stricter constraints may fail even if lenient succeeded)
+    - Do full resolution for `(x, t2)`
+    - If `(x, t2)` succeeds,  store `(x, t2)` alongside `(x,t1)`
+    - **Rationale**: We may encounter a t3 (t3>=t2 and t3< t1) and t4 (t4>=t1). While resolving for t3, its only valid to re-use t2's result, and while resolving for t4, its best to use t1's result, but we can also try t2's result.
+    - If `(x, t2)` fails, keep `(x, t1)` because `(x,t1)` was valid, and we may encounter a t3 where t3>t1.
+- **Implementation**: Use LRU with time-aware eviction, or maintain separate entries for different time ranges
+
+**Cache Scope - What Nodes to Cache**:
+- **Only cache results for nodes in the subgraph** (same as 1.1)
+- **Do NOT cache intermediate nodes** encountered during resolution
+- **Rationale**: Same as 1.1 - only safe to cache nodes we start from (least restrictive policy)
+
+**Handling depth=-1 Results - Non-Determinism Issue**:
+- **Critical correctness issue**: Reusing depth=-1 results can introduce non-determinism
+- **Problem scenario**:
+  - `(x, t1)` resolved with `depth=-1` (no path to root found)
+  - We cache this result
+  - Later, we need to resolve `(x, t2)` where `t2 >= t1` (more lenient constraints)
+  - If we reuse `(x, t1)` with depth=-1, we skip the full resolution
+  - But `(x, t2)` might actually have a path to root (more versions available at t2)
+  - This breaks determinism: without cache, pip's resolver would try dependencies deterministically and might find a path to root
+- **Why this breaks determinism**:
+  - Without cache: Resolver tries dependencies in deterministic order (newest first), explores all possibilities, may find path to root
+  - With cache: We short-circuit and return depth=-1 immediately, skipping the exploration
+  - Result: Different outcomes for same input depending on cache state
+- **Solution**: **Only cache positive results where `depth >= 0`**
+  - **Rationale**: 
+    - `depth >= 0` means a path to root was found - this is a complete, deterministic result
+    - `depth = -1` means no path found, but this might be due to insufficient exploration or time constraints
+    - By only caching `depth >= 0`, we ensure we always try to find the root path when reusing
+- **Alternative approach** (if we want to cache depth=-1):
+  - When reusing a depth=-1 result, still run a "lightweight" resolution to check if root path exists
+  - Use cached dependencies as starting point, but verify root reachability
+  - More complex, but allows caching of depth=-1 results
+- **Recommendation**: **Only cache `depth >= 0` results** for simplicity and correctness
+- **Impact**: Some successful resolutions (depth=-1) won't be cached, but this is acceptable for correctness
 
 **Expected Impact**: 15-25% reduction for nodes that resolve successfully (higher for nodes encountered multiple times)
 
@@ -493,6 +664,84 @@ self._success_cache: LRUCache[Tuple[int, int], Tuple[bool, int, Dict[int, int], 
 - **Memory savings**: 2 fewer integers per cache entry (33% reduction for 4-tuple → 2-tuple)
 - **Better hit rates**: Fewer unique keys means more cache hits
 - **Simpler implementation**: Less complexity in cache management
+
+## Implementation Details Summary
+
+### Data Structures for Time-Based Cache Lookups
+
+**Both failure and success caches use similar structures**:
+```python
+# Failure cache
+failure_cache: Dict[int, List[Tuple[int, bool]]] = {}
+# Key: node_id
+# Value: Sorted list of (time, result) tuples, sorted by time descending
+
+# Success cache  
+success_cache: Dict[int, List[Tuple[int, Tuple[int, Dict, int, Optional[Dict]]]]] = {}
+# Key: node_id
+# Value: Sorted list of (time, (depth, deps, pymask, tree)) tuples, sorted by time descending
+```
+
+**Lookup operations**:
+- Use `bisect.bisect_left()` to find first entry where `cached_time >= query_time`
+- O(log n) lookup per node_id where n = number of cached time entries for that node_id
+- Insertion: Use `bisect.insort()` to maintain sorted order (O(n) insertion)
+- **Alternative**: Use `sortedcontainers.SortedDict` for O(log n) insertions and lookups (requires external dependency)
+
+**Lookup algorithm example**:
+```python
+import bisect
+
+def check_failure_cache(node_id: int, time: int) -> Optional[bool]:
+    if node_id not in cache:
+        return None
+    entries = cache[node_id]  # sorted list of (time, result) tuples
+    # Find first entry where cached_time >= time
+    idx = bisect.bisect_left(entries, (time, False), key=lambda x: x[0])
+    if idx < len(entries):
+        return entries[idx][1]  # Return cached result
+    return None
+```
+
+### Positive Cache Integration with Dependency Graph
+
+**Key challenge**: Reconstruct resolvelib's `Result` structure from cached data
+
+**Approach**:
+1. Extract cached data: `(depth, dependency_mapping, final_pymask, dependency_tree)`
+2. Build synthetic `mapping`: `name_id -> Candidate` from `dependency_mapping`
+3. Build synthetic `graph`: `DirectedGraph` from `dependency_tree` (if available) or `dependency_mapping`
+4. Build synthetic `criteria`: Simplified or empty (may need more detail for full compatibility)
+5. Create `Result` object and compute depth
+6. Validate: Check time, pymask, conflicts
+7. Fallback: If validation fails, do full resolution
+
+**Storage trade-off**: Storing full `dependency_tree` increases memory but enables accurate graph reconstruction
+
+**When to store dependency_tree**:
+- **Option 1**: Always store (more memory, but accurate graph reconstruction)
+- **Option 2**: Only store when `debug=True` (saves memory, but may need to reconstruct)
+- **Option 3**: Store simplified version (just direct edges, not full transitive closure)
+- **Recommendation**: Start with Option 3 (simplified), measure impact, upgrade if needed
+
+### Depth=-1 Non-Determinism Resolution
+
+**Decision**: **Only cache positive results where `depth >= 0`**
+
+**Rationale**:
+- `depth >= 0`: Complete, deterministic result (path to root found)
+- `depth = -1`: Incomplete result (no path found, but might exist with different exploration)
+- Caching depth=-1 would skip exploration and break determinism
+
+**Impact**:
+- Some successful resolutions (depth=-1) won't be cached
+- This is acceptable for correctness
+- Still get benefits from caching depth>=0 results
+
+**Alternative** (if we want to cache depth=-1):
+- When reusing depth=-1 result, run lightweight verification to check root reachability
+- More complex, but allows caching of more results
+- Not recommended for initial implementation
 
 ## Notes
 

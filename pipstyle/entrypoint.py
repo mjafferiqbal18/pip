@@ -6,7 +6,7 @@ Uses resolvelib's Resolver and Resolution; computes depth and optional dependenc
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
 from pipstyle.loader import ResolutionContext, load_context
 from pipstyle.provider import DBProvider
@@ -88,14 +88,85 @@ def _build_dependency_tree(
     return {"nodes": list(nodes), "edges": edges, "mapping": {k: v.node_id for k, v in result_mapping.items()}}
 
 
+class CacheHitCounter:
+    """Simple counter for tracking cache hits during resolution."""
+
+    def __init__(self) -> None:
+        self.count: int = 0
+
+    def increment(self) -> None:
+        self.count += 1
+
+
+class ProfilingReporter(BaseReporter[Requirement, Candidate, int]):
+    """Reporter that tracks resolution statistics for profiling."""
+
+    def __init__(self) -> None:
+        self.rounds: int = 0
+        self.conflicts: int = 0
+
+    def starting_round(self, index: int) -> None:
+        """Track number of rounds."""
+        self.rounds = index + 1  # index is 0-based, rounds is 1-based
+
+    def resolving_conflicts(
+        self, causes: Collection[Any]
+    ) -> None:
+        """Track number of conflict resolution attempts."""
+        self.conflicts += 1
+
+
 class ResolutionRunner:
     """
     Holds loaded ResolutionContext. Call resolve() with (node_id, root_node_id, root_name_id, time)
     to run resolution and get (resolved, depth, dependency_tree).
     """
 
-    def __init__(self, ctx: ResolutionContext):
+    def __init__(self, ctx: ResolutionContext, subgraph_nodes: Optional[Set[int]] = None):
         self._ctx = ctx
+        # Negative failure cache: node_id -> most lenient time at which resolution failed
+        self._failure_cache: Dict[int, int] = {}
+        # Scope of nodes we are allowed to cache (typically the subgraph nodes)
+        self._subgraph_nodes: Optional[Set[int]] = subgraph_nodes
+
+    def _check_failure_cache(
+        self, node_id: int, time: int, cache_hit_counter: Optional[CacheHitCounter] = None
+    ) -> Optional[bool]:
+        """
+        Check if node_id is known to fail at the given time.
+
+        Returns:
+            True  -> node_id is guaranteed to fail (cached_failure_time >= query time)
+            None  -> no usable cached information
+        """
+        cached_failure_time = self._failure_cache.get(node_id)
+        if cached_failure_time is None:
+            return None
+        # If it failed at cached_failure_time with more lenient constraints,
+        # it will also fail at any time <= cached_failure_time.
+        if time <= cached_failure_time:
+            if cache_hit_counter is not None:
+                cache_hit_counter.increment()
+            return True
+        # time > cached_failure_time: cannot safely reuse
+        return None
+
+    def _update_failure_cache(self, node_id: int, time: int) -> None:
+        """
+        Update failure cache when node_id fails at the given time.
+
+        Only updates if:
+          1. node_id is in subgraph (if _subgraph_nodes is set)
+          2. time > current cached failure time (if exists), or node_id not in cache
+        """
+        if self._subgraph_nodes is not None and node_id not in self._subgraph_nodes:
+            # Do not cache intermediate nodes outside our subgraph
+            return
+
+        current_cached_time = self._failure_cache.get(node_id)
+        if current_cached_time is None or time > current_cached_time:
+            # New failure time is more lenient (covers more cases) or first failure
+            self._failure_cache[node_id] = time
 
     def resolve(
         self,
@@ -104,8 +175,8 @@ class ResolutionRunner:
         root_name_id: int,
         time: Optional[int] = None,
         debug: bool = False,
-        max_rounds: int = 100,
-    ) -> Tuple[bool, int, Optional[Dict[str, Any]]]:
+        max_rounds: int = 200_000,
+    ) -> Tuple[bool, int, Optional[Dict[str, Any]], Dict[str, Any]]:
         """
         Run dependency resolution for node_id with root_node_id pinned.
 
@@ -114,20 +185,39 @@ class ResolutionRunner:
         :param root_name_id: Name id of the root package; only root_node_id is allowed for that name.
         :param time: Cutoff time (epoch). If None, uses max(node_time[node_id], node_time[root_node_id]).
         :param debug: If True and resolved, return dependency_tree in the third element.
-        :param max_rounds: Max resolution rounds (resolvelib).
-        :return: (resolved, depth, dependency_tree or None).
+        :param max_rounds: Max resolution rounds (resolvelib). Default: 200000 (matches pip's limit).
+        :return: (resolved, depth, dependency_tree or None, stats_dict).
+                 stats_dict contains: failure_reason, rounds, conflicts, cache_hits
         """
+        cache_hit_counter = CacheHitCounter()
+        stats: Dict[str, Any] = {
+            "failure_reason": None,
+            "rounds": 0,
+            "conflicts": 0,
+            "cache_hits": 0,
+        }
+
         ctx = self._ctx
         if time is None:
             tn = ctx.node_time[node_id] if node_id < len(ctx.node_time) else None
             tr = ctx.node_time[root_node_id] if root_node_id < len(ctx.node_time) else None
             if tn is None or tr is None:
-                return False, -1, None
+                stats["failure_reason"] = "no_timestamp"
+                return False, -1, None, stats
             time = max(tn, tr)
+
+        # Early termination: check negative failure cache before starting resolution
+        cache_result = self._check_failure_cache(node_id, time, cache_hit_counter)
+        if cache_result is True:
+            stats["failure_reason"] = "cache_hit"
+            stats["cache_hits"] = cache_hit_counter.count
+            return False, -1, None, stats
 
         start_name_id = ctx.node_name_id[node_id] if node_id < len(ctx.node_name_id) else None
         if start_name_id is None:
-            return False, -1, None
+            stats["failure_reason"] = "no_name_id"
+            stats["cache_hits"] = cache_hit_counter.count
+            return False, -1, None, stats
 
         provider = DBProvider(
             ctx=ctx,
@@ -135,21 +225,42 @@ class ResolutionRunner:
             root_node_id=root_node_id,
             root_name_id=root_name_id,
             t=time,
+            failure_cache=self._failure_cache,
+            cache_hit_counter=cache_hit_counter,
         )
-        reporter = BaseReporter()
+        reporter = ProfilingReporter()
         resolver = Resolver(provider, reporter)
         root_requirement = Requirement(name_id=start_name_id, parent=None)
 
         try:
             result = resolver.resolve(requirements=[root_requirement], max_rounds=max_rounds)
-        except (ResolutionImpossible, ResolutionTooDeep):
-            return False, -1, None
+            stats["rounds"] = reporter.rounds
+            stats["conflicts"] = reporter.conflicts
+            stats["cache_hits"] = cache_hit_counter.count
+            stats["failure_reason"] = "success"
+        except ResolutionImpossible:
+            stats["rounds"] = reporter.rounds
+            stats["conflicts"] = reporter.conflicts
+            stats["cache_hits"] = cache_hit_counter.count
+            stats["failure_reason"] = "impossible"
+            # Resolution failed – update negative cache and report failure
+            self._update_failure_cache(node_id, time)
+            return False, -1, None, stats
+        except ResolutionTooDeep:
+            stats["rounds"] = reporter.rounds
+            stats["conflicts"] = reporter.conflicts
+            stats["cache_hits"] = cache_hit_counter.count
+            stats["failure_reason"] = "too_deep"
+            # Resolution failed – update negative cache and report failure
+            self._update_failure_cache(node_id, time)
+            return False, -1, None, stats
 
         mapping = result.mapping
         graph = result.graph
         depth = _compute_depth(mapping, graph, node_id, root_node_id)
         tree = _build_dependency_tree(mapping, graph) if debug else None
-        return True, depth, tree
+        stats["cache_hits"] = cache_hit_counter.count
+        return True, depth, tree, stats
 
 
 def resolve_one(
@@ -159,9 +270,10 @@ def resolve_one(
     root_name_id: int,
     time: Optional[int] = None,
     debug: bool = False,
-) -> Tuple[bool, int, Optional[Dict[str, Any]]]:
+    subgraph_nodes: Optional[Set[int]] = None,
+) -> Tuple[bool, int, Optional[Dict[str, Any]], Dict[str, Any]]:
     """
     One-shot resolve using an existing context.
     """
-    runner = ResolutionRunner(ctx)
+    runner = ResolutionRunner(ctx, subgraph_nodes=subgraph_nodes)
     return runner.resolve(node_id, root_node_id, root_name_id, time=time, debug=debug)

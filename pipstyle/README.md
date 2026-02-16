@@ -48,7 +48,7 @@ This package implements **dependency resolution** using preprocessed MongoDB col
 - **`ResolutionRunner(ctx)`**  
   Wraps a `ResolutionContext`. Call **`resolve(...)`** on it for each resolution run.
 
-- **`runner.resolve(node_id, root_node_id, root_name_id, time=None, debug=False, max_rounds=100)`**  
+- **`runner.resolve(node_id, root_node_id, root_name_id, time=None, debug=False, max_rounds=200_000)`**  
   Returns **`(resolved, depth, dependency_tree)`**:
   - **`resolved`**: `True` if a consistent assignment exists (root pinned, all deps satisfied, all nodes ≤ time, common Python version).
   - **`depth`**: minimum hops from `node_id` to `root_node_id` in the dependency tree, or `-1` if not resolved or root not in tree.

@@ -30,12 +30,18 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         root_node_id: int,
         root_name_id: int,
         t: int,
+        failure_cache: Optional[Dict[int, int]] = None,
+        cache_hit_counter: Optional[Any] = None,
     ):
         self._ctx = ctx
         self._start_node_id = start_node_id
         self._root_node_id = root_node_id
         self._root_name_id = root_name_id
         self._t = t
+        # Negative failure cache shared with ResolutionRunner (node_id -> failed_time)
+        self._failure_cache: Optional[Dict[int, int]] = failure_cache
+        # Cache hit counter for tracking negative cache hits during resolution
+        self._cache_hit_counter: Optional[Any] = cache_hit_counter
         self._state_mapping: Optional[Dict[int, Candidate]] = None  # set via set_state
 
     def set_state(self, state: Any) -> None:
@@ -133,6 +139,16 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
                 continue
             if nid < len(node_py_mask) and (node_py_mask[nid] & allowed_py) == 0:
                 continue
+
+            # Early termination: skip candidates that are guaranteed to fail
+            if self._failure_cache is not None:
+                cached_failure_time = self._failure_cache.get(nid)
+                if cached_failure_time is not None and self._t <= cached_failure_time:
+                    # This candidate failed at a more lenient or equal time; it will fail now.
+                    if self._cache_hit_counter is not None:
+                        self._cache_hit_counter.increment()
+                    continue
+
             valid.append(nid)
 
         valid.sort(key=lambda n: node_time[n] if n < len(node_time) and node_time[n] is not None else 0, reverse=True)
@@ -148,6 +164,15 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         src_id = requirement.parent.node_id
         if self._root_name_id == requirement.name_id:
             return candidate.node_id == self._root_node_id
+
+        # Early termination: if candidate is known to fail at this time, reject immediately.
+        if self._failure_cache is not None:
+            cached_failure_time = self._failure_cache.get(candidate.node_id)
+            if cached_failure_time is not None and self._t <= cached_failure_time:
+                if self._cache_hit_counter is not None:
+                    self._cache_hit_counter.increment()
+                return False
+
         return edge_exists_upto_t(self._ctx, src_id, requirement.name_id, candidate.node_id, self._t)
 
     def get_dependencies(self, candidate: Candidate) -> List[Requirement]:

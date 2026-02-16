@@ -179,7 +179,8 @@ def run() -> None:
         os.makedirs(trees_dir, exist_ok=True)
         print(f"[debug] Resolved trees will be written to {trees_dir!r}")
 
-    runner = ResolutionRunner(ctx)
+    # Negative cache scope: only cache failures for nodes in this subgraph
+    runner = ResolutionRunner(ctx, subgraph_nodes=nodes)
 
     num_resolved = 0
     num_resolved_reached = 0   # resolved and depth >= 0 (root in dep tree)
@@ -188,18 +189,25 @@ def run() -> None:
 
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["node_id", "resolved", "depth"])
+        writer.writerow([
+            "node_id", "resolved", "depth",
+            "failure_reason", "rounds", "conflicts", "cache_hits"
+        ])
 
         for node_id in tqdm(node_list, desc="Resolve"):
             nt = ctx.node_time[node_id] if node_id < len(ctx.node_time) else None
             if nt is None:
-                writer.writerow([node_id, False, ""])
+                writer.writerow([
+                    node_id, False, "",
+                    "no_timestamp", 0, 0, 0
+                ])
+                f.flush()  # Flush to disk so CSV updates in real-time
                 num_not_resolved += 1
                 continue
 
             t_cutoff = max(int(nt), root_time)
             try:
-                resolved, depth, tree = runner.resolve(
+                resolved, depth, tree, stats = runner.resolve(
                     node_id=node_id,
                     root_node_id=root_id,
                     root_name_id=root_name_id,
@@ -207,14 +215,29 @@ def run() -> None:
                     debug=args.debug,
                 )
             except ResolverException:
-                # Handle resolver exceptions (InconsistentCandidate, ResolutionImpossible, etc.)
+                # Handle resolver exceptions (InconsistentCandidate, etc.)
                 # These occur when there are self-dependencies, circular dependencies, or other inconsistencies
                 # Treat as not resolved
                 resolved = False
                 depth = -1
                 tree = None
+                stats = {
+                    "failure_reason": "exception",
+                    "rounds": 0,
+                    "conflicts": 0,
+                    "cache_hits": 0,
+                }
 
-            writer.writerow([node_id, resolved, depth if depth >= 0 else ""])
+            writer.writerow([
+                node_id,
+                resolved,
+                depth if depth >= 0 else "",
+                stats.get("failure_reason", ""),
+                stats.get("rounds", 0),
+                stats.get("conflicts", 0),
+                stats.get("cache_hits", 0),
+            ])
+            f.flush()  # Flush to disk so CSV updates in real-time
 
             if resolved:
                 num_resolved += 1
