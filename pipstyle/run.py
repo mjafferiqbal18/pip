@@ -15,7 +15,7 @@ import argparse
 import csv
 import json
 import os
-from typing import Any, Optional, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 
 try:
     from pymongo import MongoClient
@@ -33,7 +33,48 @@ from packaging.utils import canonicalize_name
 
 from pipstyle import load_context, ResolutionRunner
 from pipstyle.loader import ResolutionContext
+from pipstyle.provider import (
+    PREFERENCE_STRATEGY_ORIGINAL,
+    PREFERENCE_STRATEGY_CANDIDATE_COUNT,
+    PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT,
+)
 from pipstyle.resolvelib.resolvers.exceptions import ResolverException
+
+
+def manage_caches(ctx: ResolutionContext, node_count: int, stats_interval: int = 20000) -> None:
+    """
+    Manage caches: print stats and clear if needed.
+    
+    Args:
+        ctx: ResolutionContext with caches
+        node_count: Current number of nodes processed
+        stats_interval: Print stats every N nodes
+    """
+    # Print stats every stats_interval nodes
+    if node_count % stats_interval == 0:
+        chunk_stats = ctx.chunk_lru.get_stats() if ctx.chunk_lru else {}
+        header_stats = ctx.header_lru.get_stats() if ctx.header_lru else {}
+        
+        print(f"\n[cache] Node {node_count:,} stats:")
+        if ctx.chunk_lru:
+            print(f"  Chunk cache: {chunk_stats['size']:,}/{chunk_stats['capacity']:,} entries, "
+                  f"{chunk_stats['hit_rate']:.2%} hit rate, "
+                  f"{chunk_stats['hits']:,} hits, {chunk_stats['misses']:,} misses, "
+                  f"{chunk_stats['evictions']:,} evictions")
+        if ctx.header_lru:
+            print(f"  Header cache: {header_stats['size']:,}/{header_stats['capacity']:,} entries, "
+                  f"{header_stats['hit_rate']:.2%} hit rate, "
+                  f"{header_stats['hits']:,} hits, {header_stats['misses']:,} misses, "
+                  f"{header_stats['evictions']:,} evictions")
+        
+        # Clear caches if they're at 90% capacity
+        if ctx.chunk_lru and len(ctx.chunk_lru) >= int(ctx.chunk_lru.cap * 0.9):
+            cleared = ctx.chunk_lru.clear_percentage(0.7)
+            print(f"  [cache] Cleared {cleared:,} chunk cache entries (70%)")
+        
+        if ctx.header_lru and len(ctx.header_lru) >= int(ctx.header_lru.cap * 0.9):
+            cleared = ctx.header_lru.clear_percentage(0.7)
+            print(f"  [cache] Cleared {cleared:,} header cache entries (70%)")
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,9 +97,38 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--subgraph-batch-size", type=int, default=100_000, help="Batch size when streaming subgraph edges")
 
     ap.add_argument("--output-dir", default="output", help="Output directory for CSV and optional tree subdir")
+    ap.add_argument("--output-file", default=None, help="Output CSV filename (default: <subgraph>_<bit_index>.csv). If provided, overrides auto-generated name.")
     ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
     ap.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
     ap.add_argument("--debug", action="store_true", help="Store resolved dependency trees per node")
+    ap.add_argument(
+        "--preference-strategy",
+        type=str,
+        default=PREFERENCE_STRATEGY_ORIGINAL,
+        choices=[
+            PREFERENCE_STRATEGY_ORIGINAL,
+            PREFERENCE_STRATEGY_CANDIDATE_COUNT,
+            PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT,
+        ],
+        help=(
+            "Preference strategy for name_id selection: "
+            f"{PREFERENCE_STRATEGY_ORIGINAL} (vanilla), "
+            f"{PREFERENCE_STRATEGY_CANDIDATE_COUNT} (fewer candidates first), "
+            f"{PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT} (hops + candidate count)"
+        ),
+    )
+    ap.add_argument(
+        "--max-rounds",
+        type=int,
+        default=200_000,
+        help="Maximum resolution rounds (resolvelib). Default: 200000 (matches pip's limit). ResolutionTooDeep is raised if exceeded.",
+    )
+    ap.add_argument(
+        "--write-batch-size",
+        type=int,
+        default=1000,
+        help="Number of rows to buffer before writing to CSV. Default: 1000. Larger values reduce I/O but use more memory.",
+    )
 
     return ap.parse_args()
 
@@ -170,7 +240,10 @@ def run() -> None:
     print(f"[subgraph] {len(node_list):,} nodes for bit {bit_index}")
 
     os.makedirs(args.output_dir, exist_ok=True)
-    csv_name = f"{subgraph_name}_{bit_index}.csv"
+    if args.output_file:
+        csv_name = args.output_file
+    else:
+        csv_name = f"{subgraph_name}_{bit_index}.csv"
     csv_path = os.path.join(args.output_dir, csv_name)
 
     trees_dir: Optional[str] = None
@@ -179,13 +252,19 @@ def run() -> None:
         os.makedirs(trees_dir, exist_ok=True)
         print(f"[debug] Resolved trees will be written to {trees_dir!r}")
 
-    # Negative cache scope: only cache failures for nodes in this subgraph
-    runner = ResolutionRunner(ctx, subgraph_nodes=nodes)
+    # Disable negative cache for run.py (not using frontier-based processing)
+    runner = ResolutionRunner(ctx, subgraph_nodes=None, disable_cache=True)
 
     num_resolved = 0
     num_resolved_reached = 0   # resolved and depth >= 0 (root in dep tree)
     num_resolved_not_reached = 0  # resolved and depth == -1
     num_not_resolved = 0
+
+    # Buffer for bulk writes
+    row_buffer: List[List[Any]] = []
+    batch_size = args.write_batch_size
+
+    node_count = 0
 
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
@@ -193,64 +272,79 @@ def run() -> None:
             "node_id", "resolved", "depth",
             "failure_reason", "rounds", "conflicts", "cache_hits"
         ])
+        f.flush()  # Write header immediately
 
         for node_id in tqdm(node_list, desc="Resolve"):
+            node_count += 1
+            
+            # Manage caches every 20k nodes
+            manage_caches(ctx, node_count, stats_interval=20000)
             nt = ctx.node_time[node_id] if node_id < len(ctx.node_time) else None
             if nt is None:
-                writer.writerow([
+                row_buffer.append([
                     node_id, False, "",
                     "no_timestamp", 0, 0, 0
                 ])
-                f.flush()  # Flush to disk so CSV updates in real-time
                 num_not_resolved += 1
-                continue
-
-            t_cutoff = max(int(nt), root_time)
-            try:
-                resolved, depth, tree, stats = runner.resolve(
-                    node_id=node_id,
-                    root_node_id=root_id,
-                    root_name_id=root_name_id,
-                    time=t_cutoff,
-                    debug=args.debug,
-                )
-            except ResolverException:
-                # Handle resolver exceptions (InconsistentCandidate, etc.)
-                # These occur when there are self-dependencies, circular dependencies, or other inconsistencies
-                # Treat as not resolved
-                resolved = False
-                depth = -1
-                tree = None
-                stats = {
-                    "failure_reason": "exception",
-                    "rounds": 0,
-                    "conflicts": 0,
-                    "cache_hits": 0,
-                }
-
-            writer.writerow([
-                node_id,
-                resolved,
-                depth if depth >= 0 else "",
-                stats.get("failure_reason", ""),
-                stats.get("rounds", 0),
-                stats.get("conflicts", 0),
-                stats.get("cache_hits", 0),
-            ])
-            f.flush()  # Flush to disk so CSV updates in real-time
-
-            if resolved:
-                num_resolved += 1
-                if depth >= 0:
-                    num_resolved_reached += 1
-                else:
-                    num_resolved_not_reached += 1
-                if args.debug and tree is not None:
-                    tree_path = os.path.join(trees_dir, f"{node_id}.json")
-                    with open(tree_path, "w") as tf:
-                        json.dump(tree, tf, indent=0)
             else:
-                num_not_resolved += 1
+                t_cutoff = max(int(nt), root_time)
+                try:
+                    resolved, depth, tree, stats = runner.resolve(
+                        node_id=node_id,
+                        root_node_id=root_id,
+                        root_name_id=root_name_id,
+                        time=t_cutoff,
+                        debug=args.debug,
+                        max_rounds=args.max_rounds,
+                        preference_strategy=args.preference_strategy,
+                    )
+                except ResolverException:
+                    # Handle resolver exceptions (InconsistentCandidate, etc.)
+                    # These occur when there are self-dependencies, circular dependencies, or other inconsistencies
+                    # Treat as not resolved
+                    resolved = False
+                    depth = -1
+                    tree = None
+                    stats = {
+                        "failure_reason": "exception",
+                        "rounds": 0,
+                        "conflicts": 0,
+                        "cache_hits": 0,
+                    }
+
+                row_buffer.append([
+                    node_id,
+                    resolved,
+                    depth if depth >= 0 else "",
+                    stats.get("failure_reason", ""),
+                    stats.get("rounds", 0),
+                    stats.get("conflicts", 0),
+                    stats.get("cache_hits", 0),
+                ])
+
+                if resolved:
+                    num_resolved += 1
+                    if depth >= 0:
+                        num_resolved_reached += 1
+                    else:
+                        num_resolved_not_reached += 1
+                    if args.debug and tree is not None:
+                        tree_path = os.path.join(trees_dir, f"{node_id}.json")
+                        with open(tree_path, "w") as tf:
+                            json.dump(tree, tf, indent=0)
+                else:
+                    num_not_resolved += 1
+
+            # Write batch when buffer is full
+            if len(row_buffer) >= batch_size:
+                writer.writerows(row_buffer)
+                f.flush()
+                row_buffer.clear()
+
+        # Write any remaining rows
+        if row_buffer:
+            writer.writerows(row_buffer)
+            f.flush()
 
     print(f"[output] Wrote {csv_path}")
 

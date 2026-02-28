@@ -122,10 +122,11 @@ class ResolutionRunner:
     to run resolution and get (resolved, depth, dependency_tree).
     """
 
-    def __init__(self, ctx: ResolutionContext, subgraph_nodes: Optional[Set[int]] = None):
+    def __init__(self, ctx: ResolutionContext, subgraph_nodes: Optional[Set[int]] = None, disable_cache: bool = False):
         self._ctx = ctx
         # Negative failure cache: node_id -> most lenient time at which resolution failed
-        self._failure_cache: Dict[int, int] = {}
+        # Set to None if disabled to avoid any cache operations
+        self._failure_cache: Optional[Dict[int, int]] = {} if not disable_cache else None
         # Scope of nodes we are allowed to cache (typically the subgraph nodes)
         self._subgraph_nodes: Optional[Set[int]] = subgraph_nodes
 
@@ -139,6 +140,8 @@ class ResolutionRunner:
             True  -> node_id is guaranteed to fail (cached_failure_time >= query time)
             None  -> no usable cached information
         """
+        if self._failure_cache is None:
+            return None
         cached_failure_time = self._failure_cache.get(node_id)
         if cached_failure_time is None:
             return None
@@ -156,9 +159,12 @@ class ResolutionRunner:
         Update failure cache when node_id fails at the given time.
 
         Only updates if:
-          1. node_id is in subgraph (if _subgraph_nodes is set)
-          2. time > current cached failure time (if exists), or node_id not in cache
+          1. Cache is enabled (_failure_cache is not None)
+          2. node_id is in subgraph (if _subgraph_nodes is set)
+          3. time > current cached failure time (if exists), or node_id not in cache
         """
+        if self._failure_cache is None:
+            return
         if self._subgraph_nodes is not None and node_id not in self._subgraph_nodes:
             # Do not cache intermediate nodes outside our subgraph
             return
@@ -176,6 +182,7 @@ class ResolutionRunner:
         time: Optional[int] = None,
         debug: bool = False,
         max_rounds: int = 200_000,
+        preference_strategy: str = "original",
     ) -> Tuple[bool, int, Optional[Dict[str, Any]], Dict[str, Any]]:
         """
         Run dependency resolution for node_id with root_node_id pinned.
@@ -186,6 +193,8 @@ class ResolutionRunner:
         :param time: Cutoff time (epoch). If None, uses max(node_time[node_id], node_time[root_node_id]).
         :param debug: If True and resolved, return dependency_tree in the third element.
         :param max_rounds: Max resolution rounds (resolvelib). Default: 200000 (matches pip's limit).
+        :param preference_strategy: Strategy for name_id selection in get_preference(). 
+                                   Options: "original", "candidate_count", "hops_candidate_count".
         :return: (resolved, depth, dependency_tree or None, stats_dict).
                  stats_dict contains: failure_reason, rounds, conflicts, cache_hits
         """
@@ -225,8 +234,9 @@ class ResolutionRunner:
             root_node_id=root_node_id,
             root_name_id=root_name_id,
             t=time,
-            failure_cache=self._failure_cache,
+            failure_cache=self._failure_cache,  # Will be None if cache is disabled
             cache_hit_counter=cache_hit_counter,
+            preference_strategy=preference_strategy,
         )
         reporter = ProfilingReporter()
         resolver = Resolver(provider, reporter)

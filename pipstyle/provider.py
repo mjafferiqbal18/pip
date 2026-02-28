@@ -16,6 +16,12 @@ from pipstyle.resolvelib.providers import AbstractProvider
 from pipstyle.resolvelib.structs import RequirementInformation
 
 
+# Strategy constants for get_preference()
+PREFERENCE_STRATEGY_ORIGINAL = "original"  # Return identifier only (vanilla)
+PREFERENCE_STRATEGY_CANDIDATE_COUNT = "candidate_count"  # Prioritize by fewer candidates
+PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT = "hops_candidate_count"  # Prioritize by hops, then candidate count
+
+
 class DBProvider(AbstractProvider[Requirement, Candidate, int]):
     """
     Provider that uses ResolutionContext (in-memory + LRU chunks) for candidate
@@ -32,6 +38,7 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         t: int,
         failure_cache: Optional[Dict[int, int]] = None,
         cache_hit_counter: Optional[Any] = None,
+        preference_strategy: str = PREFERENCE_STRATEGY_ORIGINAL,
     ):
         self._ctx = ctx
         self._start_node_id = start_node_id
@@ -43,6 +50,15 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         # Cache hit counter for tracking negative cache hits during resolution
         self._cache_hit_counter: Optional[Any] = cache_hit_counter
         self._state_mapping: Optional[Dict[int, Candidate]] = None  # set via set_state
+        # Cache for candidate counts (name_id -> count) for preference ordering
+        self._candidate_count_cache: Dict[int, int] = {}
+        # Depth map: name_id -> min_hops from root (for hops-based prioritization)
+        self._depth_map: Dict[int, int] = {}
+        # Root package is at depth 0 (only needed for hops-based strategies)
+        if preference_strategy == PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT:
+            self._depth_map[root_name_id] = 0
+        # Preference strategy for get_preference()
+        self._preference_strategy = preference_strategy
 
     def set_state(self, state: Any) -> None:
         """Optional hook: store current resolution state for Python mask filtering."""
@@ -152,6 +168,10 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
             valid.append(nid)
 
         valid.sort(key=lambda n: node_time[n] if n < len(node_time) and node_time[n] is not None else 0, reverse=True)
+        
+        # Cache candidate count for get_preference() to prioritize by fewer versions first
+        # self._candidate_count_cache[name_id] = len(valid)
+        
         for nid in valid:
             name_id_val = node_name_id[nid] if nid < len(node_name_id) else name_id
             yield Candidate(node_id=nid, name_id=name_id_val)
@@ -187,5 +207,110 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         information: Mapping[int, Iterator[RequirementInformation[Requirement, Candidate]]],
         backtrack_causes: Sequence[RequirementInformation[Requirement, Candidate]],
     ):
-        """Prefer lower identifier (arbitrary but deterministic)."""
+        """
+        Prefer name_ids based on selected strategy:
+        
+        1. ORIGINAL: Return identifier only (vanilla behavior)
+        2. CANDIDATE_COUNT: Prioritize by fewer available candidates (most constrained first)
+        3. HOPS_CANDIDATE_COUNT: Prioritize by hops from root, then candidate count
+        
+        Returns a sortable value where lower = higher preference.
+        """
+        # Strategy 1: Original (vanilla)
+        if self._preference_strategy == PREFERENCE_STRATEGY_ORIGINAL:
+            return identifier
+        
+        # Get candidate count (needed for both optimized strategies)
+        cand_iter = candidates.get(identifier)
+        if cand_iter is None:
+            candidate_count = float('inf')
+        elif hasattr(cand_iter, '_sequence'):
+            # Already materialized in build_iter_view(), get length directly
+            candidate_count = len(cand_iter._sequence)
+        elif hasattr(cand_iter, '__len__'):
+            # Has length method (e.g., list, tuple)
+            candidate_count = len(cand_iter)
+        else:
+            # Fallback: use cached count if available, otherwise infinity
+            # This handles _FactoryIterableView case where we can't get length
+            candidate_count = self._candidate_count_cache.get(identifier, float('inf'))
+        
+        # Strategy 2: Candidate count only
+        if self._preference_strategy == PREFERENCE_STRATEGY_CANDIDATE_COUNT:
+            return (candidate_count, identifier)
+        
+        # Strategy 3: Hops + candidate count
+        if self._preference_strategy == PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT:
+            # Compute minimum hops from requirement information
+            req_info_iter = information.get(identifier, [])
+            min_hops = float('inf')
+            
+            for req_info in req_info_iter:
+                if req_info.requirement.parent is None:
+                    # Root requirement: depth 0
+                    min_hops = 0
+                    break
+                else:
+                    # Get parent's depth from map
+                    parent_name_id = req_info.requirement.parent.name_id
+                    parent_depth = self._depth_map.get(parent_name_id, float('inf'))
+                    if parent_depth != float('inf'):
+                        # Compute depth as parent_depth + 1
+                        min_hops = min(min_hops, parent_depth + 1)
+            
+            # Update depth map if we computed a valid depth
+            if min_hops != float('inf'):
+                current_depth = self._depth_map.get(identifier, float('inf'))
+                if min_hops < current_depth:
+                    # Store minimum depth found (may find shorter path later)
+                    self._depth_map[identifier] = min_hops
+            
+            return (min_hops, candidate_count, identifier)
+        
+        # Fallback (should not reach here)
         return identifier
+
+    def narrow_requirement_selection(
+        self,
+        identifiers: Iterable[int],
+        resolutions: Mapping[int, Candidate],
+        candidates: Mapping[int, Iterator[Candidate]],
+        information: Mapping[int, Iterator[RequirementInformation[Requirement, Candidate]]],
+        backtrack_causes: Sequence[RequirementInformation[Requirement, Candidate]],
+    ) -> Iterable[int]:
+        """Narrow requirement selection to prioritize backtrack causes.
+        
+        This matches pip's Tier 2 behavior: when there are backtrack causes (conflicts),
+        prioritize resolving those packages first since they block progress. This is called
+        O(1) per backtrack step, before get_preference() is called.
+        
+        Note: We skip Tier 1 (Requires-Python) because pipstyle handles Python compatibility
+        via py_mask intersection in find_matches(), not via a special identifier.
+        """
+        if not backtrack_causes:
+            # No conflicts, return all identifiers unchanged
+            return identifiers
+        
+        # Collect name_ids involved in the current backtrack
+        # This includes both the requirements that conflict and their parent candidates
+        backtrack_name_ids = set()
+        for info in backtrack_causes:
+            # The requirement that's part of the conflict
+            backtrack_name_ids.add(info.requirement.name_id)
+            # The parent candidate that required it (if exists)
+            if info.parent is not None:
+                backtrack_name_ids.add(info.parent.name_id)
+        
+        # Filter to only identifiers that are part of the backtrack
+        current_backtrack_causes = [
+            name_id for name_id in identifiers 
+            if name_id in backtrack_name_ids
+        ]
+        
+        if current_backtrack_causes:
+            # Return only backtrack causes - these must be resolved first
+            # This matches pip's behavior: prioritize conflict resolution
+            return current_backtrack_causes
+        
+        # Fallback: backtrack causes not in current identifiers (shouldn't happen in practice)
+        return identifiers

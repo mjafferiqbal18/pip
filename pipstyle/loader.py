@@ -15,6 +15,7 @@ Collections queried on-demand with LRU caching:
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -42,18 +43,23 @@ def _epoch_from_dt(x: Any) -> Optional[int]:
 
 
 class LRUCache:
-    """Generic LRU cache supporting different key types."""
+    """Generic LRU cache supporting different key types with statistics tracking."""
 
     def __init__(self, cap: int):
         self.cap = max(0, int(cap))
         self._od: OrderedDict = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
 
     def get(self, k: Any) -> Any:
         if self.cap <= 0:
             return None
         if k in self._od:
             self._od.move_to_end(k)
+            self.hits += 1
             return self._od[k]
+        self.misses += 1
         return None
 
     def has_key(self, k: Any) -> bool:
@@ -72,6 +78,39 @@ class LRUCache:
         self._od[k] = v
         while len(self._od) > self.cap:
             self._od.popitem(last=False)
+            self.evictions += 1
+
+    def clear_percentage(self, percentage: float = 0.7) -> int:
+        """
+        Clear the oldest `percentage` of entries.
+        
+        Args:
+            percentage: Fraction of entries to clear (0.0 to 1.0)
+        
+        Returns:
+            Number of entries cleared
+        """
+        if self.cap <= 0 or percentage <= 0.0:
+            return 0
+        target_size = int(len(self._od) * (1 - percentage))
+        cleared = 0
+        while len(self._od) > target_size:
+            self._od.popitem(last=False)
+            cleared += 1
+        return cleared
+
+    def get_stats(self) -> dict:
+        """Return cache statistics."""
+        total = self.hits + self.misses
+        hit_rate = self.hits / total if total > 0 else 0.0
+        return {
+            "size": len(self._od),
+            "capacity": self.cap,
+            "hits": self.hits,
+            "misses": self.misses,
+            "hit_rate": hit_rate,
+            "evictions": self.evictions,
+        }
 
     def __len__(self) -> int:
         return len(self._od)
@@ -119,6 +158,25 @@ class ResolutionContext:
     # For on-demand loading (when using MongoDB)
     chunks_coll: Any = None  # pymongo Collection or None if using preloaded data only
     adj_headers_coll: Any = None  # pymongo Collection or None if using preloaded data only
+    client: Any = None  # MongoClient instance for session management
+
+    @contextmanager
+    def get_session(self):
+        """
+        Get a MongoDB session with proper cleanup.
+        
+        Usage:
+            with ctx.get_session() as session:
+                doc = coll.find_one({}, session=session)
+        """
+        if self.client is None:
+            yield None
+            return
+        session = self.client.start_session()
+        try:
+            yield session
+        finally:
+            session.end_session()
 
     def get_chunk(self, src_id: int, dep_name_id: int, chunk: int) -> List[int]:
         """Return dst_ids for the given chunk (from cache or DB)."""
@@ -128,10 +186,12 @@ class ResolutionContext:
             if cached is not None:
                 return cached
         if self.chunks_coll is not None:
-            doc = self.chunks_coll.find_one(
-                {"src_id": src_id, "dep_name_id": dep_name_id, "chunk": chunk},
-                {"dst_ids": 1},
-            )
+            with self.get_session() as session:
+                doc = self.chunks_coll.find_one(
+                    {"src_id": src_id, "dep_name_id": dep_name_id, "chunk": chunk},
+                    {"dst_ids": 1},
+                    session=session,
+                )
             dst_ids = [int(x) for x in (doc.get("dst_ids") or [])] if doc else []
             if self.chunk_lru is not None:
                 self.chunk_lru.put(key, dst_ids)
@@ -153,10 +213,12 @@ class ResolutionContext:
         
         # Query from DB if collection is available
         if self.adj_headers_coll is not None:
-            doc = self.adj_headers_coll.find_one(
-                {"src_id": src_id, "dep_name_id": dep_name_id},
-                {"src_id": 1, "dep_name_id": 1, "mi": 1, "ma": 1, "n": 1, "total": 1},
-            )
+            with self.get_session() as session:
+                doc = self.adj_headers_coll.find_one(
+                    {"src_id": src_id, "dep_name_id": dep_name_id},
+                    {"src_id": 1, "dep_name_id": 1, "mi": 1, "ma": 1, "n": 1, "total": 1},
+                    session=session,
+                )
             if not doc:
                 if self.header_lru is not None:
                     self.header_lru.put(key, None)
@@ -215,7 +277,13 @@ def load_context(
     """
     if not _HAS_PYMONGO:
         raise RuntimeError("pymongo is required for load_context()")
-    client = MongoClient(mongo_uri)
+    client = MongoClient(
+        mongo_uri,
+        maxPoolSize=50,
+        minPoolSize=10,
+        maxIdleTimeMS=30000,
+        serverSelectionTimeoutMS=5000,
+    )
     db = client[pypi_db]
 
     node_ids_coll = db["global_graph_node_ids"]
@@ -319,4 +387,5 @@ def load_context(
         header_lru=header_lru,
         chunks_coll=chunks_coll,
         adj_headers_coll=adj_headers_coll,
+        client=client,
     )

@@ -33,6 +33,48 @@ except ImportError:
 from packaging.utils import canonicalize_name
 
 from pipstyle import load_context, ResolutionRunner
+from pipstyle.loader import ResolutionContext
+from pipstyle.provider import (
+    PREFERENCE_STRATEGY_ORIGINAL,
+    PREFERENCE_STRATEGY_CANDIDATE_COUNT,
+    PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT,
+)
+
+
+def manage_caches(ctx: ResolutionContext, node_count: int, stats_interval: int = 20000) -> None:
+    """
+    Manage caches: print stats and clear if needed.
+    
+    Args:
+        ctx: ResolutionContext with caches
+        node_count: Current number of nodes processed
+        stats_interval: Print stats every N nodes
+    """
+    # Print stats every stats_interval nodes
+    if node_count % stats_interval == 0:
+        chunk_stats = ctx.chunk_lru.get_stats() if ctx.chunk_lru else {}
+        header_stats = ctx.header_lru.get_stats() if ctx.header_lru else {}
+        
+        print(f"\n[cache] Node {node_count:,} stats:")
+        if ctx.chunk_lru:
+            print(f"  Chunk cache: {chunk_stats['size']:,}/{chunk_stats['capacity']:,} entries, "
+                  f"{chunk_stats['hit_rate']:.2%} hit rate, "
+                  f"{chunk_stats['hits']:,} hits, {chunk_stats['misses']:,} misses, "
+                  f"{chunk_stats['evictions']:,} evictions")
+        if ctx.header_lru:
+            print(f"  Header cache: {header_stats['size']:,}/{header_stats['capacity']:,} entries, "
+                  f"{header_stats['hit_rate']:.2%} hit rate, "
+                  f"{header_stats['hits']:,} hits, {header_stats['misses']:,} misses, "
+                  f"{header_stats['evictions']:,} evictions")
+        
+        # Clear caches if they're at 90% capacity
+        if ctx.chunk_lru and len(ctx.chunk_lru) >= int(ctx.chunk_lru.cap * 0.9):
+            cleared = ctx.chunk_lru.clear_percentage(0.7)
+            print(f"  [cache] Cleared {cleared:,} chunk cache entries (70%)")
+        
+        if ctx.header_lru and len(ctx.header_lru) >= int(ctx.header_lru.cap * 0.9):
+            cleared = ctx.header_lru.clear_percentage(0.7)
+            print(f"  [cache] Cleared {cleared:,} header cache entries (70%)")
 
 
 def parse_args() -> argparse.ArgumentParser:
@@ -58,9 +100,23 @@ def parse_args() -> argparse.ArgumentParser:
     ap.add_argument("--subgraph-batch-size", type=int, default=100_000, help="Batch size when streaming subgraph edges")
 
     ap.add_argument("--output-dir", default="output", help="Output directory for CSV and optional tree subdir")
+    ap.add_argument("--output-file", default=None, help="Output CSV filename (default: <subgraph>_<bit_index>_frontiers.csv). If provided, overrides auto-generated name.")
     ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
     ap.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
     ap.add_argument("--debug", action="store_true", help="Store resolved dependency trees per node")
+    ap.add_argument(
+        "--preference-strategy",
+        type=str,
+        default=PREFERENCE_STRATEGY_ORIGINAL,
+        choices=[PREFERENCE_STRATEGY_ORIGINAL, PREFERENCE_STRATEGY_CANDIDATE_COUNT, PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT],
+        help=f"Preference strategy for name_id selection: {PREFERENCE_STRATEGY_ORIGINAL} (vanilla), {PREFERENCE_STRATEGY_CANDIDATE_COUNT} (fewer candidates first), {PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT} (hops + candidate count)"
+    )
+    ap.add_argument(
+        "--max-rounds",
+        type=int,
+        default=200_000,
+        help="Maximum resolution rounds (resolvelib). Default: 200000 (matches pip's limit). ResolutionTooDeep is raised if exceeded."
+    )
 
     return ap
 
@@ -270,7 +326,10 @@ def run() -> None:
         print(f"  Frontier {fnum}: {len(frontiers[fnum]):,} nodes")
 
     os.makedirs(args.output_dir, exist_ok=True)
-    csv_name = f"{subgraph_name}_{bit_index}_frontiers.csv"
+    if args.output_file:
+        csv_name = args.output_file
+    else:
+        csv_name = f"{subgraph_name}_{bit_index}_frontiers.csv"
     csv_path = os.path.join(args.output_dir, csv_name)
 
     trees_dir: Optional[str] = None
@@ -289,6 +348,8 @@ def run() -> None:
 
     from pipstyle.resolvelib.resolvers.exceptions import ResolverException
 
+    total_node_count = 0  # Track across all frontiers
+
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
@@ -302,6 +363,10 @@ def run() -> None:
             print(f"[frontiers] Processing frontier {frontier_num} ({len(frontier_nodes):,} nodes) ...")
 
             for node_id in tqdm(frontier_nodes, desc=f"Frontier {frontier_num}"):
+                total_node_count += 1
+                
+                # Manage caches every 20k nodes
+                manage_caches(ctx, total_node_count, stats_interval=20000)
                 nt = ctx.node_time[node_id] if node_id < len(ctx.node_time) else None
                 if nt is None:
                     writer.writerow([
@@ -320,6 +385,8 @@ def run() -> None:
                         root_name_id=root_name_id,
                         time=t_cutoff,
                         debug=args.debug,
+                        preference_strategy=args.preference_strategy,
+                        max_rounds=args.max_rounds,
                     )
                 except ResolverException:
                     # Handle resolver exceptions (InconsistentCandidate, etc.)
