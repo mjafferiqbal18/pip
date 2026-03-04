@@ -404,6 +404,7 @@ def main() -> None:
     parser.add_argument("--max-rounds", type=int, default=200_000, help="Max resolution rounds")
     parser.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
     parser.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
+    parser.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 when len(dst_ids) < this (default 200)")
     parser.add_argument(
         "--preference-strategy",
         type=str,
@@ -428,6 +429,7 @@ def main() -> None:
         pypi_db=args.pypi_db,
         chunk_cache_cap=args.chunk_cache_cap,
         header_cache_cap=args.header_cache_cap,
+        chunk_cache_size_threshold=args.chunk_cache_size_threshold,
     )
     
     # Get root_name_id - try from node_id first, then from meta if needed

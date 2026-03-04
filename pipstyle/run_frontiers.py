@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import os
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -25,10 +26,24 @@ except ImportError:
     _HAS_PYMONGO = False
 
 try:
+    import psutil
+    _HAS_PSUTIL = True
+except ImportError:
+    _HAS_PSUTIL = False
+
+try:
     from tqdm import tqdm
 except ImportError:
     def tqdm(iterable, desc=None, **kwargs):
         return iterable
+
+
+logger = logging.getLogger(__name__)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
 
 from packaging.utils import canonicalize_name
 
@@ -41,43 +56,7 @@ from pipstyle.provider import (
 )
 
 
-def manage_caches(ctx: ResolutionContext, node_count: int, stats_interval: int = 20000) -> None:
-    """
-    Manage caches: print stats and clear if needed.
-    
-    Args:
-        ctx: ResolutionContext with caches
-        node_count: Current number of nodes processed
-        stats_interval: Print stats every N nodes
-    """
-    # Print stats every stats_interval nodes
-    if node_count % stats_interval == 0:
-        chunk_stats = ctx.chunk_lru.get_stats() if ctx.chunk_lru else {}
-        header_stats = ctx.header_lru.get_stats() if ctx.header_lru else {}
-        
-        print(f"\n[cache] Node {node_count:,} stats:")
-        if ctx.chunk_lru:
-            print(f"  Chunk cache: {chunk_stats['size']:,}/{chunk_stats['capacity']:,} entries, "
-                  f"{chunk_stats['hit_rate']:.2%} hit rate, "
-                  f"{chunk_stats['hits']:,} hits, {chunk_stats['misses']:,} misses, "
-                  f"{chunk_stats['evictions']:,} evictions")
-        if ctx.header_lru:
-            print(f"  Header cache: {header_stats['size']:,}/{header_stats['capacity']:,} entries, "
-                  f"{header_stats['hit_rate']:.2%} hit rate, "
-                  f"{header_stats['hits']:,} hits, {header_stats['misses']:,} misses, "
-                  f"{header_stats['evictions']:,} evictions")
-        
-        # Clear caches if they're at 90% capacity
-        if ctx.chunk_lru and len(ctx.chunk_lru) >= int(ctx.chunk_lru.cap * 0.9):
-            cleared = ctx.chunk_lru.clear_percentage(0.7)
-            print(f"  [cache] Cleared {cleared:,} chunk cache entries (70%)")
-        
-        if ctx.header_lru and len(ctx.header_lru) >= int(ctx.header_lru.cap * 0.9):
-            cleared = ctx.header_lru.clear_percentage(0.7)
-            print(f"  [cache] Cleared {cleared:,} header cache entries (70%)")
-
-
-def parse_args() -> argparse.ArgumentParser:
+def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description=(
             "Run DB-backed resolution for all nodes in a subgraph (one root bit) "
@@ -95,6 +74,12 @@ def parse_args() -> argparse.ArgumentParser:
         default=None,
         help="Root version bit index (0..nbits-1). Default: latest (nbits-1).",
     )
+    ap.add_argument(
+        "--frontiers-collection",
+        type=str,
+        default=None,
+        help="Frontiers collection name (default: <subgraph>_<root_bit_index>_frontiers). If provided, load frontiers from this collection instead of building them.",
+    )
     ap.add_argument("--mask-field", default="roots_bits", help="Field used for bit filter on edges")
     ap.add_argument("--meta-coll", default=None, help="Meta collection name (default: <subgraph>__meta)")
     ap.add_argument("--subgraph-batch-size", type=int, default=100_000, help="Batch size when streaming subgraph edges")
@@ -103,6 +88,7 @@ def parse_args() -> argparse.ArgumentParser:
     ap.add_argument("--output-file", default=None, help="Output CSV filename (default: <subgraph>_<bit_index>_frontiers.csv). If provided, overrides auto-generated name.")
     ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
     ap.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
+    ap.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 when len(dst_ids) < this (default 200)")
     ap.add_argument("--debug", action="store_true", help="Store resolved dependency trees per node")
     ap.add_argument(
         "--preference-strategy",
@@ -118,7 +104,7 @@ def parse_args() -> argparse.ArgumentParser:
         help="Maximum resolution rounds (resolvelib). Default: 200000 (matches pip's limit). ResolutionTooDeep is raised if exceeded."
     )
 
-    return ap
+    return ap.parse_args()
 
 
 def load_root_from_meta(
@@ -269,8 +255,208 @@ def group_nodes_by_frontier(
     return dict(frontiers)
 
 
+def load_frontiers_from_mongodb(
+    pypi_db: Any,
+    collection_name: str,
+    root_id: int,
+) -> Tuple[Dict[int, int], Dict[int, List[int]]]:
+    """
+    Load frontiers from MongoDB collection.
+    
+    Returns:
+        Tuple of (frontier_map, frontiers):
+        - frontier_map: Dict[node_id -> frontier_number]
+        - frontiers: Dict[frontier_number -> sorted list of node_ids]
+    """
+    coll = pypi_db[collection_name]
+    
+    # Verify collection exists
+    count = coll.count_documents({})
+    if count == 0:
+        raise RuntimeError(f"Frontiers collection {collection_name} is empty or doesn't exist.")
+    
+    print(f"[frontiers] Loading frontiers from {collection_name} ({count:,} nodes) ...")
+    
+    # Verify root_id matches
+    root_doc = coll.find_one({"_id": root_id})
+    if not root_doc:
+        raise RuntimeError(f"Root node {root_id} not found in frontiers collection.")
+    
+    saved_root_id = root_doc.get("root_id")
+    if saved_root_id != root_id:
+        raise RuntimeError(
+            f"Root ID mismatch: collection has root_id={saved_root_id}, expected {root_id}"
+        )
+    
+    # Load all frontiers
+    frontier_map: Dict[int, int] = {}
+    frontiers: Dict[int, List[int]] = defaultdict(list)
+    
+    for doc in tqdm(coll.find({}, {"_id": 1, "frontier": 1}), desc="Loading frontiers"):
+        node_id = doc.get("_id")
+        frontier_num = doc.get("frontier")
+        if node_id is not None and frontier_num is not None:
+            node_id = int(node_id)
+            frontier_num = int(frontier_num)
+            frontier_map[node_id] = frontier_num
+            if frontier_num >= 0:
+                frontiers[frontier_num].append(node_id)
+    
+    # Sort node lists in each frontier
+    for frontier_num in frontiers:
+        frontiers[frontier_num].sort()
+    
+    print(f"[frontiers] Loaded {len(frontier_map):,} nodes from {len(frontiers)} frontiers")
+    return frontier_map, dict(frontiers)
+
+
+def _should_clear_cache(
+    stats: Dict[str, Any],
+    usage_threshold: float = 0.95,
+    min_hit_rate: float = 0.90,
+    min_eviction_rate: float = 0.10,
+) -> bool:
+    """Decide whether to clear a cache based on multiple metrics."""
+    capacity = stats.get("capacity") or 0
+    size = stats.get("size") or 0
+    if capacity <= 0:
+        return False
+
+    usage = size / float(capacity)
+    hit_rate = float(stats.get("hit_rate", 0.0))
+    hits = int(stats.get("hits", 0) or 0)
+    misses = int(stats.get("misses", 0) or 0)
+    evictions = int(stats.get("evictions", 0) or 0)
+    total_accesses = hits + misses
+    eviction_rate = (evictions / float(total_accesses)) if total_accesses > 0 else 0.0
+
+    return (
+        usage >= usage_threshold
+        and hit_rate >= min_hit_rate
+        and eviction_rate >= min_eviction_rate
+    )
+
+
+def _get_process_memory_stats() -> Dict[str, Any]:
+    """Return process memory stats (RSS/VMS) if psutil is available."""
+    if not _HAS_PSUTIL:
+        return {}
+    try:
+        proc = psutil.Process()
+        mem = proc.memory_info()
+        return {"rss": mem.rss, "vms": mem.vms}
+    except Exception:
+        return {}
+
+
+def _get_mongodb_memory_stats(ctx: ResolutionContext) -> Dict[str, Any]:
+    """Return MongoDB server memory stats from serverStatus, if accessible."""
+    client = getattr(ctx, "client", None)
+    if client is None:
+        return {}
+    try:
+        status = client.admin.command("serverStatus")
+    except Exception:
+        return {}
+    mem = status.get("mem", {})
+    return {
+        "resident_mb": mem.get("resident"),
+        "virtual_mb": mem.get("virtual"),
+        "mapped_mb": mem.get("mapped"),
+    }
+
+
+def _monitor_memory(ctx: ResolutionContext, node_count: int, stats_interval: int) -> None:
+    """
+    Log memory stats periodically to help diagnose OOM / degradation.
+
+    Called from manage_caches on the same cadence as cache stats.
+    """
+    proc_stats = _get_process_memory_stats()
+    mongo_stats = _get_mongodb_memory_stats(ctx)
+    if not proc_stats and not mongo_stats:
+        return
+
+    rss = proc_stats.get("rss")
+    vms = proc_stats.get("vms")
+    msg_parts = [f"[memory] Node {node_count:,}"]
+    if rss is not None:
+        msg_parts.append(f"proc_rss={rss / (1024**3):.2f} GiB")
+    if vms is not None:
+        msg_parts.append(f"proc_vms={vms / (1024**3):.2f} GiB")
+    if mongo_stats:
+        resident = mongo_stats.get("resident_mb")
+        virtual = mongo_stats.get("virtual_mb")
+        if resident is not None:
+            msg_parts.append(f"mongo_resident={resident} MiB")
+        if virtual is not None:
+            msg_parts.append(f"mongo_virtual={virtual} MiB")
+
+    print("  " + " ".join(msg_parts))
+
+    # Simple threshold warnings (best-effort heuristics)
+    try:
+        if _HAS_PSUTIL and rss is not None:
+            total = psutil.virtual_memory().total
+            if total and rss > 0.85 * total:
+                print("  [memory] WARNING: process RSS > 85% of system memory")
+        resident_mb = mongo_stats.get("resident_mb")
+        if resident_mb is not None and resident_mb > 0:
+            # Warn if MongoDB resident exceeds 80% of system memory (approximate)
+            if _HAS_PSUTIL:
+                total_mb = psutil.virtual_memory().total / (1024**2)
+                if resident_mb > 0.8 * total_mb:
+                    print("  [memory] WARNING: MongoDB resident memory > 80% of system memory")
+    except Exception:
+        # Never let monitoring crash the main loop
+        pass
+
+
+def manage_caches(ctx: ResolutionContext, node_count: int, stats_interval: int = 20000) -> None:
+    """
+    Manage caches: print stats and clear if needed.
+    
+    Args:
+        ctx: ResolutionContext with caches
+        node_count: Current number of nodes processed
+        stats_interval: Print stats every N nodes
+    """
+    # Print stats every stats_interval nodes
+    if node_count % stats_interval == 0:
+        chunk_stats = ctx.chunk_lru.get_stats() if ctx.chunk_lru else {}
+        header_stats = ctx.header_lru.get_stats() if ctx.header_lru else {}
+
+        print(f"\n[cache] Node {node_count:,} stats:")
+        if ctx.chunk_lru:
+            print(
+                f"  Chunk cache: {chunk_stats['size']:,}/{chunk_stats['capacity']:,} entries, "
+                f"{chunk_stats['hit_rate']:.2%} hit rate, "
+                f"{chunk_stats['hits']:,} hits, {chunk_stats['misses']:,} misses, "
+                f"{chunk_stats['evictions']:,} evictions"
+            )
+        if ctx.header_lru:
+            print(
+                f"  Header cache: {header_stats['size']:,}/{header_stats['capacity']:,} entries, "
+                f"{header_stats['hit_rate']:.2%} hit rate, "
+                f"{header_stats['hits']:,} hits, {header_stats['misses']:,} misses, "
+                f"{header_stats['evictions']:,} evictions"
+            )
+
+        # Memory monitoring on the same cadence as cache stats
+        _monitor_memory(ctx, node_count, stats_interval)
+
+        # Multi-metric cache clearing: only clear when full AND effective AND evicting a lot
+        if ctx.chunk_lru and _should_clear_cache(chunk_stats):
+            cleared = ctx.chunk_lru.clear_percentage(0.25)
+            print(f"  [cache] Cleared {cleared:,} chunk cache entries (25%)")
+
+        if ctx.header_lru and _should_clear_cache(header_stats):
+            cleared = ctx.header_lru.clear_percentage(0.25)
+            print(f"  [cache] Cleared {cleared:,} header cache entries (25%)")
+
+
 def run() -> None:
-    args = parse_args().parse_args()
+    args = parse_args()
     if not _HAS_PYMONGO:
         raise RuntimeError("pymongo is required. Install with: pip install pymongo")
 
@@ -295,6 +481,7 @@ def run() -> None:
         pypi_db=args.pypi_db,
         chunk_cache_cap=args.chunk_cache_cap,
         header_cache_cap=args.header_cache_cap,
+        chunk_cache_size_threshold=args.chunk_cache_size_threshold,
     )
     name_to_id = {v: k for k, v in ctx.name_id_to_name.items()}
     root_name_id = name_to_id.get(root_pkg_canon)
@@ -306,19 +493,38 @@ def run() -> None:
         raise RuntimeError("Root node has no timestamp; cannot proceed.")
     root_time = int(ctx.node_time[root_id])
 
-    print("[subgraph] Collecting nodes ...")
-    nodes = collect_subgraph_nodes_for_bit(
-        subgraph_coll, bit_index, args.mask_field, args.subgraph_batch_size
-    )
-    # Ensure root is included in nodes (for frontier 0)
-    nodes.add(root_id)
-    print(f"[subgraph] {len(nodes):,} nodes for bit {bit_index}")
+    # Determine frontiers collection name
+    if args.frontiers_collection:
+        frontiers_collection_name = args.frontiers_collection
+    else:
+        frontiers_collection_name = f"{subgraph_name}_{bit_index}_frontiers"
+    
+    # Try to load frontiers from MongoDB, otherwise build them from subgraph
+    frontier_map: Dict[int, int] = {}
+    frontiers: Dict[int, List[int]] = {}
+    nodes: Set[int] = set()
 
-    print("[frontiers] Assigning nodes to frontiers (reverse BFS) ...")
-    frontier_map = assign_frontiers(
-        subgraph_coll, root_id, nodes, bit_index, args.mask_field, args.subgraph_batch_size
-    )
-    frontiers = group_nodes_by_frontier(nodes, frontier_map)
+    try:
+        frontier_map, frontiers = load_frontiers_from_mongodb(
+            pypi_db, frontiers_collection_name, root_id
+        )
+        nodes = set(frontier_map.keys())
+        print(f"[subgraph] Loaded {len(nodes):,} nodes from frontiers collection")
+    except (RuntimeError, Exception) as e:
+        # Collection doesn't exist or error loading - build frontiers from subgraph
+        print(f"[frontiers] Could not load from collection: {e}")
+        print("[frontiers] Building frontiers from scratch ...")
+        print("[subgraph] Collecting nodes ...")
+        nodes = collect_subgraph_nodes_for_bit(
+            subgraph_coll, bit_index, args.mask_field, args.subgraph_batch_size
+        )
+        nodes.add(root_id)
+        print(f"[subgraph] {len(nodes):,} nodes for bit {bit_index}")
+        print("[frontiers] Assigning nodes to frontiers (reverse BFS) ...")
+        frontier_map = assign_frontiers(
+            subgraph_coll, root_id, nodes, bit_index, args.mask_field, args.subgraph_batch_size
+        )
+        frontiers = group_nodes_by_frontier(nodes, frontier_map)
 
     max_frontier = max(frontiers.keys()) if frontiers else -1
     print(f"[frontiers] Assigned nodes to {max_frontier + 1} frontiers:")
@@ -357,6 +563,16 @@ def run() -> None:
             "failure_reason", "rounds", "conflicts", "cache_hits"
         ])
 
+        # Buffer for bulk writes to reduce I/O overhead
+        row_buffer: List[List[Any]] = []
+        batch_size = 500
+
+        def flush_rows() -> None:
+            if row_buffer:
+                writer.writerows(row_buffer)
+                f.flush()
+                row_buffer.clear()
+
         # Process nodes frontier-by-frontier
         for frontier_num in sorted(frontiers.keys()):
             frontier_nodes = frontiers[frontier_num]
@@ -369,60 +585,64 @@ def run() -> None:
                 manage_caches(ctx, total_node_count, stats_interval=20000)
                 nt = ctx.node_time[node_id] if node_id < len(ctx.node_time) else None
                 if nt is None:
-                    writer.writerow([
+                    row_buffer.append([
                         node_id, False, "",
                         "no_timestamp", 0, 0, 0
                     ])
-                    f.flush()  # Flush to disk so CSV updates in real-time
                     num_not_resolved += 1
-                    continue
-
-                t_cutoff = max(int(nt), root_time)
-                try:
-                    resolved, depth, tree, stats = runner.resolve(
-                        node_id=node_id,
-                        root_node_id=root_id,
-                        root_name_id=root_name_id,
-                        time=t_cutoff,
-                        debug=args.debug,
-                        preference_strategy=args.preference_strategy,
-                        max_rounds=args.max_rounds,
-                    )
-                except ResolverException:
-                    # Handle resolver exceptions (InconsistentCandidate, etc.)
-                    resolved = False
-                    depth = -1
-                    tree = None
-                    stats = {
-                        "failure_reason": "exception",
-                        "rounds": 0,
-                        "conflicts": 0,
-                        "cache_hits": 0,
-                    }
-
-                writer.writerow([
-                    node_id,
-                    resolved,
-                    depth if depth >= 0 else "",
-                    stats.get("failure_reason", ""),
-                    stats.get("rounds", 0),
-                    stats.get("conflicts", 0),
-                    stats.get("cache_hits", 0),
-                ])
-                f.flush()  # Flush to disk so CSV updates in real-time
-
-                if resolved:
-                    num_resolved += 1
-                    if depth >= 0:
-                        num_resolved_reached += 1
-                    else:
-                        num_resolved_not_reached += 1
-                    if args.debug and tree is not None and trees_dir is not None:
-                        tree_path = os.path.join(trees_dir, f"{node_id}.json")
-                        with open(tree_path, "w") as tf:
-                            json.dump(tree, tf, indent=0)
                 else:
-                    num_not_resolved += 1
+                    t_cutoff = max(int(nt), root_time)
+                    try:
+                        resolved, depth, tree, stats = runner.resolve(
+                            node_id=node_id,
+                            root_node_id=root_id,
+                            root_name_id=root_name_id,
+                            time=t_cutoff,
+                            debug=args.debug,
+                            preference_strategy=args.preference_strategy,
+                            max_rounds=args.max_rounds,
+                        )
+                    except ResolverException:
+                        # Handle resolver exceptions (InconsistentCandidate, etc.)
+                        resolved = False
+                        depth = -1
+                        tree = None
+                        stats = {
+                            "failure_reason": "exception",
+                            "rounds": 0,
+                            "conflicts": 0,
+                            "cache_hits": 0,
+                        }
+
+                    row_buffer.append([
+                        node_id,
+                        resolved,
+                        depth if depth >= 0 else "",
+                        stats.get("failure_reason", ""),
+                        stats.get("rounds", 0),
+                        stats.get("conflicts", 0),
+                        stats.get("cache_hits", 0),
+                    ])
+
+                    if resolved:
+                        num_resolved += 1
+                        if depth >= 0:
+                            num_resolved_reached += 1
+                        else:
+                            num_resolved_not_reached += 1
+                        if args.debug and tree is not None and trees_dir is not None:
+                            tree_path = os.path.join(trees_dir, f"{node_id}.json")
+                            with open(tree_path, "w") as tf:
+                                json.dump(tree, tf, indent=0)
+                    else:
+                        num_not_resolved += 1
+
+                # Flush batch when buffer is full
+                if len(row_buffer) >= batch_size:
+                    flush_rows()
+
+        # Flush any remaining rows
+        flush_rows()
 
     print(f"[output] Wrote {csv_path}")
 

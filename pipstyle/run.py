@@ -14,8 +14,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import os
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
     from pymongo import MongoClient
@@ -24,10 +25,24 @@ except ImportError:
     _HAS_PYMONGO = False
 
 try:
+    import psutil
+    _HAS_PSUTIL = True
+except ImportError:
+    _HAS_PSUTIL = False
+
+try:
     from tqdm import tqdm
 except ImportError:
     def tqdm(iterable, desc=None, **kwargs):
         return iterable
+
+
+logger = logging.getLogger(__name__)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
 
 from packaging.utils import canonicalize_name
 
@@ -39,42 +54,6 @@ from pipstyle.provider import (
     PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT,
 )
 from pipstyle.resolvelib.resolvers.exceptions import ResolverException
-
-
-def manage_caches(ctx: ResolutionContext, node_count: int, stats_interval: int = 20000) -> None:
-    """
-    Manage caches: print stats and clear if needed.
-    
-    Args:
-        ctx: ResolutionContext with caches
-        node_count: Current number of nodes processed
-        stats_interval: Print stats every N nodes
-    """
-    # Print stats every stats_interval nodes
-    if node_count % stats_interval == 0:
-        chunk_stats = ctx.chunk_lru.get_stats() if ctx.chunk_lru else {}
-        header_stats = ctx.header_lru.get_stats() if ctx.header_lru else {}
-        
-        print(f"\n[cache] Node {node_count:,} stats:")
-        if ctx.chunk_lru:
-            print(f"  Chunk cache: {chunk_stats['size']:,}/{chunk_stats['capacity']:,} entries, "
-                  f"{chunk_stats['hit_rate']:.2%} hit rate, "
-                  f"{chunk_stats['hits']:,} hits, {chunk_stats['misses']:,} misses, "
-                  f"{chunk_stats['evictions']:,} evictions")
-        if ctx.header_lru:
-            print(f"  Header cache: {header_stats['size']:,}/{header_stats['capacity']:,} entries, "
-                  f"{header_stats['hit_rate']:.2%} hit rate, "
-                  f"{header_stats['hits']:,} hits, {header_stats['misses']:,} misses, "
-                  f"{header_stats['evictions']:,} evictions")
-        
-        # Clear caches if they're at 90% capacity
-        if ctx.chunk_lru and len(ctx.chunk_lru) >= int(ctx.chunk_lru.cap * 0.9):
-            cleared = ctx.chunk_lru.clear_percentage(0.7)
-            print(f"  [cache] Cleared {cleared:,} chunk cache entries (70%)")
-        
-        if ctx.header_lru and len(ctx.header_lru) >= int(ctx.header_lru.cap * 0.9):
-            cleared = ctx.header_lru.clear_percentage(0.7)
-            print(f"  [cache] Cleared {cleared:,} header cache entries (70%)")
 
 
 def parse_args() -> argparse.Namespace:
@@ -100,6 +79,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--output-file", default=None, help="Output CSV filename (default: <subgraph>_<bit_index>.csv). If provided, overrides auto-generated name.")
     ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
     ap.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
+    ap.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 when len(dst_ids) < this (default 200)")
     ap.add_argument("--debug", action="store_true", help="Store resolved dependency trees per node")
     ap.add_argument(
         "--preference-strategy",
@@ -195,6 +175,151 @@ def collect_subgraph_nodes_for_bit(
     return nodes
 
 
+def _should_clear_cache(
+    stats: Dict[str, Any],
+    usage_threshold: float = 0.95,
+    min_hit_rate: float = 0.90,
+    min_eviction_rate: float = 0.10,
+) -> bool:
+    """Decide whether to clear a cache based on multiple metrics."""
+    capacity = stats.get("capacity") or 0
+    size = stats.get("size") or 0
+    if capacity <= 0:
+        return False
+
+    usage = size / float(capacity)
+    hit_rate = float(stats.get("hit_rate", 0.0))
+    hits = int(stats.get("hits", 0) or 0)
+    misses = int(stats.get("misses", 0) or 0)
+    evictions = int(stats.get("evictions", 0) or 0)
+    total_accesses = hits + misses
+    eviction_rate = (evictions / float(total_accesses)) if total_accesses > 0 else 0.0
+
+    return (
+        usage >= usage_threshold
+        and hit_rate >= min_hit_rate
+        and eviction_rate >= min_eviction_rate
+    )
+
+
+def _get_process_memory_stats() -> Dict[str, Any]:
+    """Return process memory stats (RSS/VMS) if psutil is available."""
+    if not _HAS_PSUTIL:
+        return {}
+    try:
+        proc = psutil.Process()
+        mem = proc.memory_info()
+        return {"rss": mem.rss, "vms": mem.vms}
+    except Exception:
+        return {}
+
+
+def _get_mongodb_memory_stats(ctx: ResolutionContext) -> Dict[str, Any]:
+    """Return MongoDB server memory stats from serverStatus, if accessible."""
+    client = getattr(ctx, "client", None)
+    if client is None:
+        return {}
+    try:
+        status = client.admin.command("serverStatus")
+    except Exception:
+        return {}
+    mem = status.get("mem", {})
+    return {
+        "resident_mb": mem.get("resident"),
+        "virtual_mb": mem.get("virtual"),
+        "mapped_mb": mem.get("mapped"),
+    }
+
+
+def _monitor_memory(ctx: ResolutionContext, node_count: int, stats_interval: int) -> None:
+    """
+    Log memory stats periodically to help diagnose OOM / degradation.
+
+    Called from manage_caches on the same cadence as cache stats.
+    """
+    proc_stats = _get_process_memory_stats()
+    mongo_stats = _get_mongodb_memory_stats(ctx)
+    if not proc_stats and not mongo_stats:
+        return
+
+    rss = proc_stats.get("rss")
+    vms = proc_stats.get("vms")
+    msg_parts = [f"[memory] Node {node_count:,}"]
+    if rss is not None:
+        msg_parts.append(f"proc_rss={rss / (1024**3):.2f} GiB")
+    if vms is not None:
+        msg_parts.append(f"proc_vms={vms / (1024**3):.2f} GiB")
+    if mongo_stats:
+        resident = mongo_stats.get("resident_mb")
+        virtual = mongo_stats.get("virtual_mb")
+        if resident is not None:
+            msg_parts.append(f"mongo_resident={resident} MiB")
+        if virtual is not None:
+            msg_parts.append(f"mongo_virtual={virtual} MiB")
+
+    print("  " + " ".join(msg_parts))
+
+    # Simple threshold warnings (best-effort heuristics)
+    try:
+        if _HAS_PSUTIL and rss is not None:
+            total = psutil.virtual_memory().total
+            if total and rss > 0.85 * total:
+                print("  [memory] WARNING: process RSS > 85% of system memory")
+        resident_mb = mongo_stats.get("resident_mb")
+        if resident_mb is not None and resident_mb > 0:
+            # Warn if MongoDB resident exceeds 80% of system memory (approximate)
+            if _HAS_PSUTIL:
+                total_mb = psutil.virtual_memory().total / (1024**2)
+                if resident_mb > 0.8 * total_mb:
+                    print("  [memory] WARNING: MongoDB resident memory > 80% of system memory")
+    except Exception:
+        # Never let monitoring crash the main loop
+        pass
+
+
+def manage_caches(ctx: ResolutionContext, node_count: int, stats_interval: int = 20000) -> None:
+    """
+    Manage caches: print stats and clear if needed.
+    
+    Args:
+        ctx: ResolutionContext with caches
+        node_count: Current number of nodes processed
+        stats_interval: Print stats every N nodes
+    """
+    # Print stats every stats_interval nodes
+    if node_count % stats_interval == 0:
+        chunk_stats = ctx.chunk_lru.get_stats() if ctx.chunk_lru else {}
+        header_stats = ctx.header_lru.get_stats() if ctx.header_lru else {}
+
+        print(f"\n[cache] Node {node_count:,} stats:")
+        if ctx.chunk_lru:
+            print(
+                f"  Chunk cache: {chunk_stats['size']:,}/{chunk_stats['capacity']:,} entries, "
+                f"{chunk_stats['hit_rate']:.2%} hit rate, "
+                f"{chunk_stats['hits']:,} hits, {chunk_stats['misses']:,} misses, "
+                f"{chunk_stats['evictions']:,} evictions"
+            )
+        if ctx.header_lru:
+            print(
+                f"  Header cache: {header_stats['size']:,}/{header_stats['capacity']:,} entries, "
+                f"{header_stats['hit_rate']:.2%} hit rate, "
+                f"{header_stats['hits']:,} hits, {header_stats['misses']:,} misses, "
+                f"{header_stats['evictions']:,} evictions"
+            )
+
+        # Memory monitoring on the same cadence as cache stats
+        _monitor_memory(ctx, node_count, stats_interval)
+
+        # Multi-metric cache clearing: only clear when full AND effective AND evicting a lot
+        if ctx.chunk_lru and _should_clear_cache(chunk_stats):
+            cleared = ctx.chunk_lru.clear_percentage(0.25)
+            print(f"  [cache] Cleared {cleared:,} chunk cache entries (25%)")
+
+        if ctx.header_lru and _should_clear_cache(header_stats):
+            cleared = ctx.header_lru.clear_percentage(0.25)
+            print(f"  [cache] Cleared {cleared:,} header cache entries (25%)")
+
+
 def run() -> None:
     args = parse_args()
     if not _HAS_PYMONGO:
@@ -221,6 +346,7 @@ def run() -> None:
         pypi_db=args.pypi_db,
         chunk_cache_cap=args.chunk_cache_cap,
         header_cache_cap=args.header_cache_cap,
+        chunk_cache_size_threshold=args.chunk_cache_size_threshold,
     )
     name_to_id = {v: k for k, v in ctx.name_id_to_name.items()}
     root_name_id = name_to_id.get(root_pkg_canon)

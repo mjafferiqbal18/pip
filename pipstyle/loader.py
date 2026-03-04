@@ -14,10 +14,16 @@ Collections queried on-demand with LRU caching:
 
 from __future__ import annotations
 
+import logging
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+# Default timeout for point lookups (ms). Prevents hanging queries.
+DEFAULT_QUERY_TIMEOUT_MS = 5000
 
 # Optional: only needed when loading from MongoDB
 try:
@@ -155,10 +161,51 @@ class ResolutionContext:
     chunk_lru: Optional[LRUCache] = None
     header_lru: Optional[LRUCache] = None
 
+    # Only cache a chunk when chunk index is 0 and len(dst_ids) < this threshold (avoids caching last chunks of multi-chunk edges).
+    chunk_cache_size_threshold: int = 200
+
     # For on-demand loading (when using MongoDB)
     chunks_coll: Any = None  # pymongo Collection or None if using preloaded data only
     adj_headers_coll: Any = None  # pymongo Collection or None if using preloaded data only
     client: Any = None  # MongoClient instance for session management
+
+    def get_chunk(self, src_id: int, dep_name_id: int, chunk: int) -> List[int]:
+        """Return dst_ids for the given chunk (from cache or DB). No per-call session; uses shared client pool."""
+        key = (src_id, dep_name_id, chunk)
+        if self.chunk_lru is not None:
+            cached = self.chunk_lru.get(key)
+            if cached is not None:
+                return cached
+        if self.chunks_coll is not None:
+            try:
+                doc = self.chunks_coll.find_one(
+                    {"src_id": src_id, "dep_name_id": dep_name_id, "chunk": chunk},
+                    {"dst_ids": 1},
+                    max_time_ms=DEFAULT_QUERY_TIMEOUT_MS,
+                )
+            except Exception as e:
+                logger.warning(
+                    "MongoDB get_chunk error (%s): %s",
+                    type(e).__name__,
+                    e,
+                    exc_info=False,
+                )
+                dst_ids = []
+                if self.chunk_lru is not None:
+                    if chunk == 0 and len(dst_ids) < self.chunk_cache_size_threshold:
+                        self.chunk_lru.put(key, dst_ids)
+                return dst_ids
+            dst_ids = [int(x) for x in (doc.get("dst_ids") or [])] if doc else []
+            if self.chunk_lru is not None:
+                # Only cache chunk 0 when size is below threshold (avoids wastefully caching last chunks of multi-chunk edges).
+                if chunk == 0 and len(dst_ids) < self.chunk_cache_size_threshold:
+                    self.chunk_lru.put(key, dst_ids)
+            return dst_ids
+        return []
+
+    def get_dep_name_ids(self, src_id: int) -> List[int]:
+        """Return list of dep_name_id for src_id (from preloaded dict)."""
+        return self.adj_deps.get(src_id, [])
 
     @contextmanager
     def get_session(self):
@@ -178,30 +225,6 @@ class ResolutionContext:
         finally:
             session.end_session()
 
-    def get_chunk(self, src_id: int, dep_name_id: int, chunk: int) -> List[int]:
-        """Return dst_ids for the given chunk (from cache or DB)."""
-        key = (src_id, dep_name_id, chunk)
-        if self.chunk_lru is not None:
-            cached = self.chunk_lru.get(key)
-            if cached is not None:
-                return cached
-        if self.chunks_coll is not None:
-            with self.get_session() as session:
-                doc = self.chunks_coll.find_one(
-                    {"src_id": src_id, "dep_name_id": dep_name_id, "chunk": chunk},
-                    {"dst_ids": 1},
-                    session=session,
-                )
-            dst_ids = [int(x) for x in (doc.get("dst_ids") or [])] if doc else []
-            if self.chunk_lru is not None:
-                self.chunk_lru.put(key, dst_ids)
-            return dst_ids
-        return []
-
-    def get_dep_name_ids(self, src_id: int) -> List[int]:
-        """Return list of dep_name_id for src_id (from preloaded dict)."""
-        return self.adj_deps.get(src_id, [])
-
     def get_header(self, src_id: int, dep_name_id: int) -> Optional[DepHeader]:
         """Return DepHeader for (src_id, dep_name_id) (from cache or DB)."""
         key = (src_id, dep_name_id)
@@ -211,19 +234,30 @@ class ResolutionContext:
             cached = self.header_lru.get(key)
             return cached  # Could be None if we cached that header doesn't exist
         
-        # Query from DB if collection is available
+        # Query from DB if collection is available. No per-call session; uses shared client pool.
         if self.adj_headers_coll is not None:
-            with self.get_session() as session:
+            try:
                 doc = self.adj_headers_coll.find_one(
                     {"src_id": src_id, "dep_name_id": dep_name_id},
                     {"src_id": 1, "dep_name_id": 1, "mi": 1, "ma": 1, "n": 1, "total": 1},
-                    session=session,
+                    max_time_ms=DEFAULT_QUERY_TIMEOUT_MS,
                 )
+            except Exception as e:
+                logger.warning(
+                    "MongoDB get_header error (%s): %s",
+                    type(e).__name__,
+                    e,
+                    exc_info=False,
+                )
+                if self.header_lru is not None:
+                    self.header_lru.put(key, None)
+                return None
+
             if not doc:
                 if self.header_lru is not None:
                     self.header_lru.put(key, None)
                 return None
-            
+
             mi = doc.get("mi") or []
             ma = doc.get("ma") or []
             nn = doc.get("n") or []
@@ -231,13 +265,13 @@ class ResolutionContext:
                 if self.header_lru is not None:
                     self.header_lru.put(key, None)
                 return None
-            
+
             L = len(nn)
             if len(mi) != L or len(ma) != L:
                 if self.header_lru is not None:
                     self.header_lru.put(key, None)
                 return None
-            
+
             chunks_list: List[ChunkInfo] = []
             overall_min = None
             overall_max = None
@@ -250,7 +284,7 @@ class ResolutionContext:
                     overall_min = min_t if overall_min is None else min(overall_min, min_t)
                 if max_t is not None:
                     overall_max = max_t if overall_max is None else max(overall_max, max_t)
-            
+
             header = DepHeader(
                 src_id=int(doc["src_id"]),
                 dep_name_id=int(doc["dep_name_id"]),
@@ -261,7 +295,7 @@ class ResolutionContext:
             if self.header_lru is not None:
                 self.header_lru.put(key, header)
             return header
-        
+
         return None
 
 
@@ -270,6 +304,7 @@ def load_context(
     pypi_db: str = "pypi_dump",
     chunk_cache_cap: int = 200_000,
     header_cache_cap: int = 500_000,
+    chunk_cache_size_threshold: int = 200,
 ) -> ResolutionContext:
     """
     Load in-memory collections from MongoDB and create resolution context.
@@ -374,7 +409,7 @@ def load_context(
 
     chunk_lru = LRUCache(chunk_cache_cap)
     header_lru = LRUCache(header_cache_cap)
-    print(f"[load] Initialized LRU caches: chunk_cap={chunk_cache_cap:,}, header_cap={header_cache_cap:,}")
+    print(f"[load] Initialized LRU caches: chunk_cap={chunk_cache_cap:,}, header_cap={header_cache_cap:,}, chunk_cache_size_threshold={chunk_cache_size_threshold}")
     print("[load] Context loading complete")
     
     return ResolutionContext(
@@ -385,6 +420,7 @@ def load_context(
         adj_deps=adj_deps,
         chunk_lru=chunk_lru,
         header_lru=header_lru,
+        chunk_cache_size_threshold=chunk_cache_size_threshold,
         chunks_coll=chunks_coll,
         adj_headers_coll=adj_headers_coll,
         client=client,
