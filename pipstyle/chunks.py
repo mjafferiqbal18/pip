@@ -57,11 +57,27 @@ def iter_candidates_newest_first(
         return
     if h.min_t is not None and h.min_t > t:
         return
+    # Determine which chunks are relevant at this time
+    usable_chunks = [ci for ci in reversed(h.chunks) if ci.min_t is None or ci.min_t <= t]
 
-    for ci in reversed(h.chunks):
+    # Try to batch-load chunks when multiple are needed and the context supports it.
+    bulk_chunks: dict[int, List[int]] = {}
+    get_chunks_bulk = getattr(ctx, "get_chunks_bulk", None)
+    if get_chunks_bulk is not None and len(usable_chunks) > 1:
+        chunk_indexes = [ci.chunk for ci in usable_chunks]
+        try:
+            bulk_chunks = get_chunks_bulk(src_id, dep_name_id, chunk_indexes) or {}
+        except Exception:
+            # Fallback to per-chunk loading on any error
+            bulk_chunks = {}
+
+    for ci in usable_chunks:
         if ci.min_t is not None and ci.min_t > t:
             continue
-        dst_ids = ctx.get_chunk(src_id, dep_name_id, ci.chunk)
+        if bulk_chunks:
+            dst_ids = bulk_chunks.get(ci.chunk, [])
+        else:
+            dst_ids = ctx.get_chunk(src_id, dep_name_id, ci.chunk)
         if not dst_ids:
             continue
         if ci.max_t is not None and ci.max_t <= t:

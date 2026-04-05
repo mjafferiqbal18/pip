@@ -16,6 +16,7 @@ import csv
 import json
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
@@ -52,6 +53,9 @@ from pipstyle.provider import (
     PREFERENCE_STRATEGY_ORIGINAL,
     PREFERENCE_STRATEGY_CANDIDATE_COUNT,
     PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT,
+    INTERSECTION_STRATEGY_SET,
+    INTERSECTION_STRATEGY_LIST,
+    INTERSECTION_STRATEGY_SET_EARLY,
 )
 from pipstyle.resolvelib.resolvers.exceptions import ResolverException
 
@@ -77,9 +81,10 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--output-dir", default="output", help="Output directory for CSV and optional tree subdir")
     ap.add_argument("--output-file", default=None, help="Output CSV filename (default: <subgraph>_<bit_index>.csv). If provided, overrides auto-generated name.")
-    ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
+    ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for small-chunk cache")
     ap.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
-    ap.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 when len(dst_ids) < this (default 200)")
+    ap.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 in small cache when len(dst_ids) < this (default 200)")
+    ap.add_argument("--chunk-large-cache-cap", type=int, default=20_000, help="LRU cap for large-chunk cache")
     ap.add_argument("--debug", action="store_true", help="Store resolved dependency trees per node")
     ap.add_argument(
         "--preference-strategy",
@@ -108,6 +113,53 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=1000,
         help="Number of rows to buffer before writing to CSV. Default: 1000. Larger values reduce I/O but use more memory.",
+    )
+    ap.add_argument(
+        "--intersection-strategy",
+        type=str,
+        default=INTERSECTION_STRATEGY_SET,
+        choices=[INTERSECTION_STRATEGY_SET, INTERSECTION_STRATEGY_LIST, INTERSECTION_STRATEGY_SET_EARLY],
+        help=(
+            "Intersection strategy for multi-parent requirements: "
+            f"{INTERSECTION_STRATEGY_SET} (set-based, default), "
+            f"{INTERSECTION_STRATEGY_LIST} (list-based K-way intersection)"
+        ),
+    )
+    ap.add_argument(
+        "--edge-struct-cache-cap",
+        type=int,
+        default=20_000,
+        help="Max number of edges to cache in per-edge structural allowed_set cache (default 20000, 0 disables).",
+    )
+    ap.add_argument(
+        "--cache-intersections",
+        action="store_true",
+        help="Enable per-identifier structural intersection cache (multi-layer caching).",
+    )
+    ap.add_argument(
+        "--identifier-struct-cache-cap",
+        type=int,
+        default=20_000,
+        help="Max number of identifier+parents combinations to cache in structural intersection cache (default 20000, 0 disables).",
+    )
+    ap.add_argument(
+        "--max-rss-delta-gb",
+        type=float,
+        default=None,
+        metavar="GB",
+        help="Abort resolution when process RSS increases by more than this many GB. Failure reason too_large; sleeps 1s then continues. Requires psutil.",
+    )
+    ap.add_argument(
+        "--memory-grace-seconds",
+        type=float,
+        default=120.0,
+        help="When --max-rss-delta-gb is set: do not check memory for this many seconds after each resolution start. Default: 120.",
+    )
+    ap.add_argument(
+        "--memory-poll-interval-seconds",
+        type=float,
+        default=3.0,
+        help="When --max-rss-delta-gb is set: poll RSS at most this often (seconds) after the grace period. Default: 3.",
     )
 
     return ap.parse_args()
@@ -347,6 +399,7 @@ def run() -> None:
         chunk_cache_cap=args.chunk_cache_cap,
         header_cache_cap=args.header_cache_cap,
         chunk_cache_size_threshold=args.chunk_cache_size_threshold,
+        chunk_large_cache_cap=args.chunk_large_cache_cap,
     )
     name_to_id = {v: k for k, v in ctx.name_id_to_name.items()}
     root_name_id = name_to_id.get(root_pkg_canon)
@@ -415,6 +468,7 @@ def run() -> None:
             else:
                 t_cutoff = max(int(nt), root_time)
                 try:
+                    max_rss_delta = int(args.max_rss_delta_gb * (1024 ** 3)) if args.max_rss_delta_gb is not None else None
                     resolved, depth, tree, stats = runner.resolve(
                         node_id=node_id,
                         root_node_id=root_id,
@@ -423,6 +477,13 @@ def run() -> None:
                         debug=args.debug,
                         max_rounds=args.max_rounds,
                         preference_strategy=args.preference_strategy,
+                        intersection_strategy=args.intersection_strategy,
+                        edge_struct_cache_cap=args.edge_struct_cache_cap,
+                        cache_intersections=args.cache_intersections,
+                        identifier_struct_cache_cap=args.identifier_struct_cache_cap,
+                        max_rss_delta=max_rss_delta,
+                        memory_grace_seconds=args.memory_grace_seconds,
+                        memory_poll_interval_seconds=args.memory_poll_interval_seconds,
                     )
                 except ResolverException:
                     # Handle resolver exceptions (InconsistentCandidate, etc.)
@@ -460,6 +521,9 @@ def run() -> None:
                             json.dump(tree, tf, indent=0)
                 else:
                     num_not_resolved += 1
+
+                if stats.get("failure_reason") == "too_large":
+                    time.sleep(1)
 
             # Write batch when buffer is full
             if len(row_buffer) >= batch_size:

@@ -5,14 +5,17 @@ Uses resolvelib's Resolver and Resolution; computes depth and optional dependenc
 
 from __future__ import annotations
 
+import time as _time_module
 from collections import deque
 from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
 from pipstyle.loader import ResolutionContext, load_context
+from pipstyle.profiling import ResolutionProfile
 from pipstyle.provider import DBProvider
 from pipstyle.structures import Candidate, Requirement
 from pipstyle.resolvelib.reporters import BaseReporter
 from pipstyle.resolvelib.resolvers import (
+    ResolutionAborted,
     ResolutionImpossible,
     ResolutionTooDeep,
     Resolver,
@@ -99,15 +102,30 @@ class CacheHitCounter:
 
 
 class ProfilingReporter(BaseReporter[Requirement, Candidate, int]):
-    """Reporter that tracks resolution statistics for profiling."""
+    """Reporter that tracks resolution statistics and optional profile (criteria/mapping sizes)."""
 
-    def __init__(self) -> None:
+    def __init__(self, profile: Optional[Any] = None) -> None:
         self.rounds: int = 0
         self.conflicts: int = 0
+        self._profile = profile
 
     def starting_round(self, index: int) -> None:
         """Track number of rounds."""
         self.rounds = index + 1  # index is 0-based, rounds is 1-based
+
+    def ending_round(self, index: int, state: Any) -> None:
+        """Track criteria/mapping sizes when profiling."""
+        if self._profile is not None:
+            n_criteria = len(getattr(state, "criteria", {}))
+            n_mapping = len(getattr(state, "mapping", {}))
+            self._profile.record_criteria_mapping(n_criteria, n_mapping)
+
+    def ending(self, state: Any) -> None:
+        """Record final criteria/mapping when resolution succeeds."""
+        if self._profile is not None:
+            n_criteria = len(getattr(state, "criteria", {}))
+            n_mapping = len(getattr(state, "mapping", {}))
+            self._profile.record_criteria_mapping(n_criteria, n_mapping)
 
     def resolving_conflicts(
         self, causes: Collection[Any]
@@ -183,6 +201,16 @@ class ResolutionRunner:
         debug: bool = False,
         max_rounds: int = 200_000,
         preference_strategy: str = "original",
+        profile: bool = False,
+        intersection_strategy: str = "set",
+        edge_struct_cache_cap: int = 20_000,
+        cache_intersections: bool = False,
+        identifier_struct_cache_cap: int = 20_000,
+        max_rss_delta: Optional[int] = None,
+        memory_grace_seconds: float = 120.0,
+        memory_poll_interval_seconds: float = 3.0,
+        forced_pins: Optional[Dict[int, int]] = None,
+        capture_reuse_snapshot: bool = False,
     ) -> Tuple[bool, int, Optional[Dict[str, Any]], Dict[str, Any]]:
         """
         Run dependency resolution for node_id with root_node_id pinned.
@@ -193,10 +221,16 @@ class ResolutionRunner:
         :param time: Cutoff time (epoch). If None, uses max(node_time[node_id], node_time[root_node_id]).
         :param debug: If True and resolved, return dependency_tree in the third element.
         :param max_rounds: Max resolution rounds (resolvelib). Default: 200000 (matches pip's limit).
-        :param preference_strategy: Strategy for name_id selection in get_preference(). 
-                                   Options: "original", "candidate_count", "hops_candidate_count".
+        :param preference_strategy: Strategy for name_id selection in get_preference().
+        :param profile: If True, record pipeline-stage timers and include them in stats["profile_timers"].
+        :param identifier_struct_cache_cap: Cap for per-identifier structural intersection cache.
+        :param max_rss_delta: If set (bytes), abort resolution when process RSS increases by more than this (raises ResolutionAborted). Enables "too_large" failure_reason.
+        :param memory_grace_seconds: When max_rss_delta is set, do not check memory for this many seconds after resolution start. Default 120.
+        :param memory_poll_interval_seconds: When max_rss_delta is set, sample RSS at most this often (seconds) after the grace period. Default 3.
+        :param forced_pins: Optional name_id -> node_id pins (e.g. S_common from a prior root); root_name_id is never forced here.
+        :param capture_reuse_snapshot: If True and resolution succeeds, stats include reuse_snapshot (mapping + graph forwards for S_common).
         :return: (resolved, depth, dependency_tree or None, stats_dict).
-                 stats_dict contains: failure_reason, rounds, conflicts, cache_hits
+                 stats_dict contains: failure_reason, rounds, conflicts, cache_hits[, profile_timers]
         """
         cache_hit_counter = CacheHitCounter()
         stats: Dict[str, Any] = {
@@ -204,6 +238,7 @@ class ResolutionRunner:
             "rounds": 0,
             "conflicts": 0,
             "cache_hits": 0,
+            "root_name_id_seen": False,
         }
 
         ctx = self._ctx
@@ -212,6 +247,7 @@ class ResolutionRunner:
             tr = ctx.node_time[root_node_id] if root_node_id < len(ctx.node_time) else None
             if tn is None or tr is None:
                 stats["failure_reason"] = "no_timestamp"
+                stats["root_name_id_seen"] = False
                 return False, -1, None, stats
             time = max(tn, tr)
 
@@ -220,13 +256,63 @@ class ResolutionRunner:
         if cache_result is True:
             stats["failure_reason"] = "cache_hit"
             stats["cache_hits"] = cache_hit_counter.count
+            stats["root_name_id_seen"] = False
             return False, -1, None, stats
 
         start_name_id = ctx.node_name_id[node_id] if node_id < len(ctx.node_name_id) else None
         if start_name_id is None:
             stats["failure_reason"] = "no_name_id"
             stats["cache_hits"] = cache_hit_counter.count
+            stats["root_name_id_seen"] = False
             return False, -1, None, stats
+
+        profile: Optional[ResolutionProfile] = ResolutionProfile() if profile else None
+        _rss_bytes: Optional[int] = None
+        if max_rss_delta is not None:
+            try:
+                import psutil
+                _rss_bytes = psutil.Process().memory_info().rss
+            except Exception:
+                pass
+        if profile is not None:
+            ctx.set_profile_timers(profile)
+            # Record memory and cache sizes before resolution
+            if _rss_bytes is None:
+                try:
+                    import psutil
+                    _rss_bytes = psutil.Process().memory_info().rss
+                except Exception:
+                    pass
+            _chunk_len = len(ctx.chunk_lru) if ctx.chunk_lru is not None else None
+            _header_len = len(ctx.header_lru) if ctx.header_lru is not None else None
+            profile.set_memory_before(rss_bytes=_rss_bytes, chunk_cache_len=_chunk_len, header_cache_len=_header_len)
+
+        def _check_abort() -> None:
+            if max_rss_delta is None or _rss_bytes is None:
+                return
+            start = _resolution_start_time
+            if start is None:
+                return
+            now = _time_module.time()
+            if now - start < memory_grace_seconds:
+                return
+            if now - _last_memory_check_time[0] < memory_poll_interval_seconds:
+                return
+            _last_memory_check_time[0] = now
+            try:
+                import psutil
+                current = psutil.Process().memory_info().rss
+                if current - _rss_bytes > max_rss_delta:
+                    raise ResolutionAborted()
+            except ResolutionAborted:
+                raise
+            except Exception:
+                pass
+
+        _resolution_start_time: Optional[float] = None
+        _last_memory_check_time: List[float] = [0.0]
+
+        timers: Optional[ResolutionProfile] = profile
 
         provider = DBProvider(
             ctx=ctx,
@@ -237,40 +323,102 @@ class ResolutionRunner:
             failure_cache=self._failure_cache,  # Will be None if cache is disabled
             cache_hit_counter=cache_hit_counter,
             preference_strategy=preference_strategy,
+            timers=profile,
+            intersection_strategy=intersection_strategy,
+            edge_struct_cache_cap=edge_struct_cache_cap,
+            cache_intersections=cache_intersections,
+            identifier_struct_cache_cap=identifier_struct_cache_cap,
+            forced_pins=forced_pins,
         )
-        reporter = ProfilingReporter()
-        resolver = Resolver(provider, reporter)
+        reporter = ProfilingReporter(profile=profile)
+        resolver = Resolver(provider, reporter, timers=profile)
         root_requirement = Requirement(name_id=start_name_id, parent=None)
 
         try:
-            result = resolver.resolve(requirements=[root_requirement], max_rounds=max_rounds)
-            stats["rounds"] = reporter.rounds
-            stats["conflicts"] = reporter.conflicts
-            stats["cache_hits"] = cache_hit_counter.count
-            stats["failure_reason"] = "success"
-        except ResolutionImpossible:
-            stats["rounds"] = reporter.rounds
-            stats["conflicts"] = reporter.conflicts
-            stats["cache_hits"] = cache_hit_counter.count
-            stats["failure_reason"] = "impossible"
-            # Resolution failed – update negative cache and report failure
-            self._update_failure_cache(node_id, time)
-            return False, -1, None, stats
-        except ResolutionTooDeep:
-            stats["rounds"] = reporter.rounds
-            stats["conflicts"] = reporter.conflicts
-            stats["cache_hits"] = cache_hit_counter.count
-            stats["failure_reason"] = "too_deep"
-            # Resolution failed – update negative cache and report failure
-            self._update_failure_cache(node_id, time)
-            return False, -1, None, stats
+            try:
+                _resolution_start_time = _time_module.time()
+                check_abort_cb = _check_abort if max_rss_delta is not None else None
+                result = resolver.resolve(
+                    requirements=[root_requirement],
+                    max_rounds=max_rounds,
+                    check_abort=check_abort_cb,
+                )
+                stats["rounds"] = reporter.rounds
+                stats["conflicts"] = reporter.conflicts
+                stats["cache_hits"] = cache_hit_counter.count
+                stats["failure_reason"] = "success"
+            except ResolutionImpossible:
+                stats["rounds"] = reporter.rounds
+                stats["conflicts"] = reporter.conflicts
+                stats["cache_hits"] = cache_hit_counter.count
+                stats["failure_reason"] = "impossible"
+                stats["root_name_id_seen"] = provider._root_name_id_seen
+                # Resolution failed – update negative cache and report failure
+                self._update_failure_cache(node_id, time)
+                if timers is not None:
+                    stats["profile_timers"] = timers
+                return False, -1, None, stats
+            except ResolutionTooDeep:
+                stats["rounds"] = reporter.rounds
+                stats["conflicts"] = reporter.conflicts
+                stats["cache_hits"] = cache_hit_counter.count
+                stats["failure_reason"] = "too_deep"
+                stats["root_name_id_seen"] = provider._root_name_id_seen
+                # Resolution failed – update negative cache and report failure
+                self._update_failure_cache(node_id, time)
+                if timers is not None:
+                    stats["profile_timers"] = timers
+                return False, -1, None, stats
+            except ResolutionAborted:
+                stats["rounds"] = reporter.rounds
+                stats["conflicts"] = reporter.conflicts
+                stats["cache_hits"] = cache_hit_counter.count
+                stats["failure_reason"] = "too_large"
+                stats["root_name_id_seen"] = provider._root_name_id_seen
+                if timers is not None:
+                    # Sample memory and cache sizes at abort time so profile reflects the actual delta.
+                    try:
+                        import psutil
+                        rss_after = psutil.Process().memory_info().rss
+                    except Exception:
+                        rss_after = None
+                    chunk_len = len(ctx.chunk_lru) if ctx.chunk_lru is not None else None
+                    header_len = len(ctx.header_lru) if ctx.header_lru is not None else None
+                    timers.set_memory_after(rss_bytes=rss_after, chunk_cache_len=chunk_len, header_cache_len=header_len)
+                    stats["profile_timers"] = timers
+                return False, -1, None, stats
 
-        mapping = result.mapping
-        graph = result.graph
-        depth = _compute_depth(mapping, graph, node_id, root_node_id)
-        tree = _build_dependency_tree(mapping, graph) if debug else None
-        stats["cache_hits"] = cache_hit_counter.count
-        return True, depth, tree, stats
+            mapping = result.mapping
+            graph = result.graph
+            pinned_root = mapping.get(root_name_id)
+            if pinned_root is None or pinned_root.node_id != root_node_id:
+                # Root is not pinned in the final mapping, so it is not reachable from start.
+                depth = -1
+            else:
+                depth = _compute_depth(mapping, graph, node_id, root_node_id)
+            tree = _build_dependency_tree(mapping, graph) if debug else None
+            stats["cache_hits"] = cache_hit_counter.count
+            stats["root_name_id_seen"] = provider._root_name_id_seen
+            if capture_reuse_snapshot:
+                stats["reuse_snapshot"] = {
+                    "mapping_name_to_node": {k: v.node_id for k, v in mapping.items()},
+                    "forwards_name": {k: list(v) for k, v in graph._forwards.items()},
+                }
+            if timers is not None:
+                stats["profile_timers"] = timers
+            return True, depth, tree, stats
+        finally:
+            if timers is not None and stats.get("failure_reason") != "too_large":
+                ctx.set_profile_timers(None)
+                # Record memory and cache sizes after resolution
+                try:
+                    import psutil
+                    rss_after = psutil.Process().memory_info().rss
+                except Exception:
+                    rss_after = None
+                chunk_len = len(ctx.chunk_lru) if ctx.chunk_lru is not None else None
+                header_len = len(ctx.header_lru) if ctx.header_lru is not None else None
+                timers.set_memory_after(rss_bytes=rss_after, chunk_cache_len=chunk_len, header_cache_len=header_len)
 
 
 def resolve_one(

@@ -15,6 +15,7 @@ Collections queried on-demand with LRU caching:
 from __future__ import annotations
 
 import logging
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -158,10 +159,15 @@ class ResolutionContext:
     adj_deps: Dict[int, List[int]] = field(default_factory=dict)
 
     # LRU caches for on-demand loading
-    chunk_lru: Optional[LRUCache] = None
+    # - chunk_lru: caches "small" chunks (existing behavior for chunk 0 up to a size threshold)
+    # - chunk_lru_large: optional cache for all other chunks (including large chunk 0 and all chunk>0)
+    chunk_lru: Optional[LRUCache] = None  # small-chunk cache
     header_lru: Optional[LRUCache] = None
+    chunk_lru_large: Optional[LRUCache] = None
 
-    # Only cache a chunk when chunk index is 0 and len(dst_ids) < this threshold (avoids caching last chunks of multi-chunk edges).
+    # Small-chunk threshold: chunk 0 with len(dst_ids) < this goes to chunk_lru.
+    # Everything else (including larger chunk 0 and all chunk>0) goes to chunk_lru_large
+    # when that cache is enabled.
     chunk_cache_size_threshold: int = 200
 
     # For on-demand loading (when using MongoDB)
@@ -169,39 +175,74 @@ class ResolutionContext:
     adj_headers_coll: Any = None  # pymongo Collection or None if using preloaded data only
     client: Any = None  # MongoClient instance for session management
 
+    # Optional pipeline-stage timers (set by runner when profile=True)
+    _profile_timers: Any = field(default=None, repr=False, init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_profile_timers", None)
+
+    def set_profile_timers(self, timers: Optional[Any]) -> None:
+        """Set or clear the timers object used for profiling (chunk/header time)."""
+        self._profile_timers = timers
+
     def get_chunk(self, src_id: int, dep_name_id: int, chunk: int) -> List[int]:
         """Return dst_ids for the given chunk (from cache or DB). No per-call session; uses shared client pool."""
-        key = (src_id, dep_name_id, chunk)
-        if self.chunk_lru is not None:
-            cached = self.chunk_lru.get(key)
-            if cached is not None:
-                return cached
-        if self.chunks_coll is not None:
-            try:
-                doc = self.chunks_coll.find_one(
-                    {"src_id": src_id, "dep_name_id": dep_name_id, "chunk": chunk},
-                    {"dst_ids": 1},
-                    max_time_ms=DEFAULT_QUERY_TIMEOUT_MS,
-                )
-            except Exception as e:
-                logger.warning(
-                    "MongoDB get_chunk error (%s): %s",
-                    type(e).__name__,
-                    e,
-                    exc_info=False,
-                )
-                dst_ids = []
-                if self.chunk_lru is not None:
-                    if chunk == 0 and len(dst_ids) < self.chunk_cache_size_threshold:
-                        self.chunk_lru.put(key, dst_ids)
-                return dst_ids
-            dst_ids = [int(x) for x in (doc.get("dst_ids") or [])] if doc else []
+        t0 = time.perf_counter() if getattr(self, "_profile_timers", None) else None
+        try:
+            key = (src_id, dep_name_id, chunk)
+            # Check small and large chunk caches
             if self.chunk_lru is not None:
-                # Only cache chunk 0 when size is below threshold (avoids wastefully caching last chunks of multi-chunk edges).
-                if chunk == 0 and len(dst_ids) < self.chunk_cache_size_threshold:
+                cached = self.chunk_lru.get(key)
+                if cached is not None:
+                    if self._profile_timers is not None:
+                        self._profile_timers.add_chunk_call(len(cached))
+                    return cached
+            if self.chunk_lru_large is not None:
+                cached_large = self.chunk_lru_large.get(key)
+                if cached_large is not None:
+                    if self._profile_timers is not None:
+                        self._profile_timers.add_chunk_call(len(cached_large))
+                    return cached_large
+            if self.chunks_coll is not None:
+                try:
+                    doc = self.chunks_coll.find_one(
+                        {"src_id": src_id, "dep_name_id": dep_name_id, "chunk": chunk},
+                        {"dst_ids": 1},
+                        max_time_ms=DEFAULT_QUERY_TIMEOUT_MS,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "MongoDB get_chunk error (%s): %s",
+                        type(e).__name__,
+                        e,
+                        exc_info=False,
+                    )
+                    dst_ids = []
+                    # Apply same caching policy on error path (dst_ids will be empty, but that's fine).
+                    if self.chunk_lru is not None and chunk == 0 and len(dst_ids) < self.chunk_cache_size_threshold:
+                        self.chunk_lru.put(key, dst_ids)
+                    elif self.chunk_lru_large is not None:
+                        self.chunk_lru_large.put(key, dst_ids)
+                    if self._profile_timers is not None:
+                        self._profile_timers.add_chunk_call(len(dst_ids))
+                    return dst_ids
+                dst_ids = [int(x) for x in (doc.get("dst_ids") or [])] if doc else []
+                # Small vs large chunk caching policy:
+                # - If chunk 0 and "small" -> small cache
+                # - Else (chunk != 0 OR large) -> large cache (if enabled)
+                if chunk == 0 and self.chunk_lru is not None and len(dst_ids) < self.chunk_cache_size_threshold:
                     self.chunk_lru.put(key, dst_ids)
-            return dst_ids
-        return []
+                elif self.chunk_lru_large is not None:
+                    self.chunk_lru_large.put(key, dst_ids)
+                if self._profile_timers is not None:
+                    self._profile_timers.add_chunk_call(len(dst_ids))
+                return dst_ids
+            if self._profile_timers is not None:
+                self._profile_timers.add_chunk_call(0)
+            return []
+        finally:
+            if t0 is not None and getattr(self, "_profile_timers", None):
+                self._profile_timers.add_chunk_header(time.perf_counter() - t0)
 
     def get_dep_name_ids(self, src_id: int) -> List[int]:
         """Return list of dep_name_id for src_id (from preloaded dict)."""
@@ -227,76 +268,164 @@ class ResolutionContext:
 
     def get_header(self, src_id: int, dep_name_id: int) -> Optional[DepHeader]:
         """Return DepHeader for (src_id, dep_name_id) (from cache or DB)."""
-        key = (src_id, dep_name_id)
-        
-        # Try cache first - check if key exists (even if value is None)
-        if self.header_lru is not None and self.header_lru.has_key(key):
-            cached = self.header_lru.get(key)
-            return cached  # Could be None if we cached that header doesn't exist
-        
-        # Query from DB if collection is available. No per-call session; uses shared client pool.
-        if self.adj_headers_coll is not None:
+        t0 = time.perf_counter() if getattr(self, "_profile_timers", None) else None
+        try:
+            key = (src_id, dep_name_id)
+            
+            # Try cache first - check if key exists (even if value is None)
+            if self.header_lru is not None and self.header_lru.has_key(key):
+                cached = self.header_lru.get(key)
+                return cached  # Could be None if we cached that header doesn't exist
+            
+            # Query from DB if collection is available. No per-call session; uses shared client pool.
+            if self.adj_headers_coll is not None:
+                try:
+                    doc = self.adj_headers_coll.find_one(
+                        {"src_id": src_id, "dep_name_id": dep_name_id},
+                        {"src_id": 1, "dep_name_id": 1, "mi": 1, "ma": 1, "n": 1, "total": 1},
+                        max_time_ms=DEFAULT_QUERY_TIMEOUT_MS,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "MongoDB get_header error (%s): %s",
+                        type(e).__name__,
+                        e,
+                        exc_info=False,
+                    )
+                    if self.header_lru is not None:
+                        self.header_lru.put(key, None)
+                    return None
+
+                if not doc:
+                    if self.header_lru is not None:
+                        self.header_lru.put(key, None)
+                    return None
+
+                mi = doc.get("mi") or []
+                ma = doc.get("ma") or []
+                nn = doc.get("n") or []
+                if not (isinstance(mi, list) and isinstance(ma, list) and isinstance(nn, list)):
+                    if self.header_lru is not None:
+                        self.header_lru.put(key, None)
+                    return None
+
+                L = len(nn)
+                if len(mi) != L or len(ma) != L:
+                    if self.header_lru is not None:
+                        self.header_lru.put(key, None)
+                    return None
+
+                chunks_list: List[ChunkInfo] = []
+                overall_min = None
+                overall_max = None
+                for idx in range(L):
+                    min_t = int(mi[idx]) if mi[idx] is not None else None
+                    max_t = int(ma[idx]) if ma[idx] is not None else None
+                    cnt = int(nn[idx]) if nn[idx] is not None else 0
+                    chunks_list.append(ChunkInfo(chunk=idx, n=cnt, min_t=min_t, max_t=max_t))
+                    if min_t is not None:
+                        overall_min = min_t if overall_min is None else min(overall_min, min_t)
+                    if max_t is not None:
+                        overall_max = max_t if overall_max is None else max(overall_max, max_t)
+
+                header = DepHeader(
+                    src_id=int(doc["src_id"]),
+                    dep_name_id=int(doc["dep_name_id"]),
+                    chunks=chunks_list,
+                    min_t=overall_min,
+                    max_t=overall_max,
+                )
+                if self.header_lru is not None:
+                    self.header_lru.put(key, header)
+                return header
+
+            return None
+        finally:
+            if t0 is not None and getattr(self, "_profile_timers", None):
+                self._profile_timers.add_chunk_header(time.perf_counter() - t0)
+
+    def get_chunks_bulk(self, src_id: int, dep_name_id: int, chunks: List[int]) -> Dict[int, List[int]]:
+        """
+        Best-effort bulk fetch of multiple chunks for a single edge.
+        Returns a mapping chunk_index -> dst_ids. Falls back to per-chunk get_chunk
+        when bulk fetch is not available.
+        """
+        result: Dict[int, List[int]] = {}
+        if not chunks:
+            return result
+
+        # If we don't have a collection or bulk fetch is not possible, fall back to per-chunk get_chunk.
+        if self.chunks_coll is None:
+            for ch in chunks:
+                result[ch] = self.get_chunk(src_id, dep_name_id, ch)
+            return result
+
+        t0 = time.perf_counter() if getattr(self, "_profile_timers", None) else None
+        try:
+            # First, try to satisfy as many chunks as possible from caches.
+            missing: List[int] = []
+            for ch in chunks:
+                key = (src_id, dep_name_id, ch)
+                cached: Optional[List[int]] = None
+                if self.chunk_lru is not None:
+                    cached = self.chunk_lru.get(key)
+                if cached is None and self.chunk_lru_large is not None:
+                    cached = self.chunk_lru_large.get(key)
+                if cached is not None:
+                    result[ch] = cached
+                    if self._profile_timers is not None:
+                        self._profile_timers.add_chunk_call(len(cached))
+                else:
+                    missing.append(ch)
+
+            if not missing:
+                return result
+
+            # Bulk query for missing chunks.
             try:
-                doc = self.adj_headers_coll.find_one(
-                    {"src_id": src_id, "dep_name_id": dep_name_id},
-                    {"src_id": 1, "dep_name_id": 1, "mi": 1, "ma": 1, "n": 1, "total": 1},
+                cursor = self.chunks_coll.find(
+                    {
+                        "src_id": src_id,
+                        "dep_name_id": dep_name_id,
+                        "chunk": {"$in": missing},
+                    },
+                    {"chunk": 1, "dst_ids": 1},
                     max_time_ms=DEFAULT_QUERY_TIMEOUT_MS,
                 )
+                found: Dict[int, List[int]] = {}
+                for doc in cursor:
+                    ch = int(doc.get("chunk"))
+                    dst_ids = [int(x) for x in (doc.get("dst_ids") or [])]
+                    found[ch] = dst_ids
             except Exception as e:
                 logger.warning(
-                    "MongoDB get_header error (%s): %s",
+                    "MongoDB get_chunks_bulk error (%s): %s",
                     type(e).__name__,
                     e,
                     exc_info=False,
                 )
-                if self.header_lru is not None:
-                    self.header_lru.put(key, None)
-                return None
+                # Fallback to per-chunk get_chunk on error.
+                for ch in missing:
+                    result[ch] = self.get_chunk(src_id, dep_name_id, ch)
+                return result
 
-            if not doc:
-                if self.header_lru is not None:
-                    self.header_lru.put(key, None)
-                return None
+            for ch in missing:
+                key = (src_id, dep_name_id, ch)
+                dst_ids = found.get(ch, [])
+                result[ch] = dst_ids
+                # Cache according to small/large policy.
+                if ch == 0 and self.chunk_lru is not None and len(dst_ids) < self.chunk_cache_size_threshold:
+                    self.chunk_lru.put(key, dst_ids)
+                elif self.chunk_lru_large is not None:
+                    self.chunk_lru_large.put(key, dst_ids)
+                if self._profile_timers is not None:
+                    self._profile_timers.add_chunk_call(len(dst_ids))
 
-            mi = doc.get("mi") or []
-            ma = doc.get("ma") or []
-            nn = doc.get("n") or []
-            if not (isinstance(mi, list) and isinstance(ma, list) and isinstance(nn, list)):
-                if self.header_lru is not None:
-                    self.header_lru.put(key, None)
-                return None
-
-            L = len(nn)
-            if len(mi) != L or len(ma) != L:
-                if self.header_lru is not None:
-                    self.header_lru.put(key, None)
-                return None
-
-            chunks_list: List[ChunkInfo] = []
-            overall_min = None
-            overall_max = None
-            for idx in range(L):
-                min_t = int(mi[idx]) if mi[idx] is not None else None
-                max_t = int(ma[idx]) if ma[idx] is not None else None
-                cnt = int(nn[idx]) if nn[idx] is not None else 0
-                chunks_list.append(ChunkInfo(chunk=idx, n=cnt, min_t=min_t, max_t=max_t))
-                if min_t is not None:
-                    overall_min = min_t if overall_min is None else min(overall_min, min_t)
-                if max_t is not None:
-                    overall_max = max_t if overall_max is None else max(overall_max, max_t)
-
-            header = DepHeader(
-                src_id=int(doc["src_id"]),
-                dep_name_id=int(doc["dep_name_id"]),
-                chunks=chunks_list,
-                min_t=overall_min,
-                max_t=overall_max,
-            )
-            if self.header_lru is not None:
-                self.header_lru.put(key, header)
-            return header
-
-        return None
+            return result
+        finally:
+            if t0 is not None and getattr(self, "_profile_timers", None):
+                # Treat bulk time as chunk_header time since it is dominated by Mongo I/O.
+                self._profile_timers.add_chunk_header(time.perf_counter() - t0)
 
 
 def load_context(
@@ -305,6 +434,7 @@ def load_context(
     chunk_cache_cap: int = 200_000,
     header_cache_cap: int = 500_000,
     chunk_cache_size_threshold: int = 200,
+    chunk_large_cache_cap: int = 20_000,
 ) -> ResolutionContext:
     """
     Load in-memory collections from MongoDB and create resolution context.
@@ -408,8 +538,15 @@ def load_context(
     print(f"[load] Skipping global_graph_adj_headers (will query on-demand with LRU cache cap={header_cache_cap:,})")
 
     chunk_lru = LRUCache(chunk_cache_cap)
+    chunk_lru_large = LRUCache(chunk_large_cache_cap)
     header_lru = LRUCache(header_cache_cap)
-    print(f"[load] Initialized LRU caches: chunk_cap={chunk_cache_cap:,}, header_cap={header_cache_cap:,}, chunk_cache_size_threshold={chunk_cache_size_threshold}")
+    print(
+        "[load] Initialized LRU caches: "
+        f"chunk_cap={chunk_cache_cap:,}, "
+        f"chunk_large_cap={chunk_large_cache_cap:,}, "
+        f"header_cap={header_cache_cap:,}, "
+        f"chunk_cache_size_threshold={chunk_cache_size_threshold}"
+    )
     print("[load] Context loading complete")
     
     return ResolutionContext(
@@ -420,6 +557,7 @@ def load_context(
         adj_deps=adj_deps,
         chunk_lru=chunk_lru,
         header_lru=header_lru,
+        chunk_lru_large=chunk_lru_large,
         chunk_cache_size_threshold=chunk_cache_size_threshold,
         chunks_coll=chunks_coll,
         adj_headers_coll=adj_headers_coll,

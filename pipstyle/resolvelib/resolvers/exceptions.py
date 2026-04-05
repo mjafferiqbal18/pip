@@ -55,3 +55,8 @@ class ResolutionTooDeep(ResolutionError):
     def __init__(self, round_count: int) -> None:
         super().__init__(round_count)
         self.round_count = round_count
+
+
+class ResolutionAborted(ResolutionError):
+    """Raised when resolution is aborted externally (e.g. memory limit exceeded)."""
+    pass

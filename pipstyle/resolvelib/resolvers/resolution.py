@@ -3,7 +3,8 @@ from __future__ import annotations
 import collections
 import itertools
 import operator
-from typing import TYPE_CHECKING, Generic
+import time
+from typing import TYPE_CHECKING, Any, Callable, Generic
 
 from ..structs import (
     CT,
@@ -418,7 +419,12 @@ class Resolution(Generic[RT, CT, KT]):
         """Extract causes from list of criterion and deduplicate"""
         return list({id(i): i for c in criteron for i in c.information}.values())
 
-    def resolve(self, requirements: Iterable[RT], max_rounds: int) -> State[RT, CT, KT]:
+    def resolve(
+        self,
+        requirements: Iterable[RT],
+        max_rounds: int,
+        check_abort: Callable[[], None] | None = None,
+    ) -> State[RT, CT, KT]:
         if self._states:
             raise RuntimeError("already resolved")
 
@@ -449,6 +455,8 @@ class Resolution(Generic[RT, CT, KT]):
 
         for round_index in range(max_rounds):
             self._r.starting_round(index=round_index)
+            if check_abort is not None:
+                check_abort()
 
             # Handle if optimistic backjumping has been running for too long
             if self._optimistic_backjumping_ratio and self._save_states is not None:
@@ -568,10 +576,20 @@ class Resolver(AbstractResolver[RT, CT, KT]):
 
     base_exception = ResolverException
 
+    def __init__(
+        self,
+        provider: AbstractProvider[RT, CT, KT],
+        reporter: BaseReporter[RT, CT, KT],
+        timers: Any = None,
+    ) -> None:
+        super().__init__(provider, reporter)
+        self._timers = timers
+
     def resolve(  # type: ignore[override]
         self,
         requirements: Iterable[RT],
         max_rounds: int = 100,
+        check_abort: Callable[[], None] | None = None,
     ) -> Result[RT, CT, KT]:
         """Take a collection of constraints, spit out the resolution result.
 
@@ -601,8 +619,20 @@ class Resolver(AbstractResolver[RT, CT, KT]):
             `max_rounds` argument.
         """
         resolution = Resolution(self.provider, self.reporter)
-        state = resolution.resolve(requirements, max_rounds=max_rounds)
-        return _build_result(state)
+        t0 = time.perf_counter() if self._timers else None
+        try:
+            state = resolution.resolve(
+                requirements, max_rounds=max_rounds, check_abort=check_abort
+            )
+        finally:
+            if t0 is not None and self._timers:
+                self._timers.add_round_loop(time.perf_counter() - t0)
+        t1 = time.perf_counter() if self._timers else None
+        try:
+            return _build_result(state)
+        finally:
+            if t1 is not None and self._timers:
+                self._timers.add_build_result(time.perf_counter() - t1)
 
 
 def _has_route_to_root(

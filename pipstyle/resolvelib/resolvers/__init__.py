@@ -4,6 +4,7 @@ from .criterion import Criterion
 from .exceptions import (
     InconsistentCandidate,
     RequirementsConflicted,
+    ResolutionAborted,
     ResolutionError,
     ResolutionImpossible,
     ResolutionTooDeep,
@@ -18,6 +19,7 @@ __all__ = [
     "RequirementInformation",
     "RequirementsConflicted",
     "Resolution",
+    "ResolutionAborted",
     "ResolutionError",
     "ResolutionImpossible",
     "ResolutionTooDeep",

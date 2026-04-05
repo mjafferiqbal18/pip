@@ -15,6 +15,7 @@ import csv
 import json
 import logging
 import os
+import time
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -53,6 +54,9 @@ from pipstyle.provider import (
     PREFERENCE_STRATEGY_ORIGINAL,
     PREFERENCE_STRATEGY_CANDIDATE_COUNT,
     PREFERENCE_STRATEGY_HOPS_CANDIDATE_COUNT,
+    INTERSECTION_STRATEGY_SET,
+    INTERSECTION_STRATEGY_LIST,
+    INTERSECTION_STRATEGY_SET_EARLY,
 )
 
 
@@ -65,6 +69,11 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--mongo-uri", default="mongodb://localhost:27017", help="MongoDB connection URI")
     ap.add_argument("--pypi-db", default="pypi_dump", help="Database name for PyPI collections")
+    ap.add_argument(
+        "--frontiers-db",
+        default="frontiers",
+        help="Database name for precomputed frontiers collections",
+    )
     ap.add_argument("--subgraphs-db", default="subgraphs", help="Database name for subgraph collections")
 
     ap.add_argument("--subgraph", required=True, help="Subgraph collection name (e.g. urllib3_subgraph)")
@@ -78,7 +87,10 @@ def parse_args() -> argparse.Namespace:
         "--frontiers-collection",
         type=str,
         default=None,
-        help="Frontiers collection name (default: <subgraph>_<root_bit_index>_frontiers). If provided, load frontiers from this collection instead of building them.",
+        help=(
+            "Frontiers collection name (default: <subgraph>_<root_bit_index>_frontiers). "
+            "Lookup order is: frontiers DB -> pypi DB -> build from streamed edges."
+        ),
     )
     ap.add_argument("--mask-field", default="roots_bits", help="Field used for bit filter on edges")
     ap.add_argument("--meta-coll", default=None, help="Meta collection name (default: <subgraph>__meta)")
@@ -86,9 +98,10 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--output-dir", default="output", help="Output directory for CSV and optional tree subdir")
     ap.add_argument("--output-file", default=None, help="Output CSV filename (default: <subgraph>_<bit_index>_frontiers.csv). If provided, overrides auto-generated name.")
-    ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for chunk cache")
+    ap.add_argument("--chunk-cache-cap", type=int, default=200_000, help="LRU cap for small-chunk cache")
+    ap.add_argument("--chunk-large-cache-cap", type=int, default=20_000, help="LRU cap for large-chunk cache")
     ap.add_argument("--header-cache-cap", type=int, default=500_000, help="LRU cap for header cache")
-    ap.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 when len(dst_ids) < this (default 200)")
+    ap.add_argument("--chunk-cache-size-threshold", type=int, default=200, help="Only cache chunk 0 in small cache when len(dst_ids) < this (default 200)")
     ap.add_argument("--debug", action="store_true", help="Store resolved dependency trees per node")
     ap.add_argument(
         "--preference-strategy",
@@ -102,6 +115,67 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=200_000,
         help="Maximum resolution rounds (resolvelib). Default: 200000 (matches pip's limit). ResolutionTooDeep is raised if exceeded."
+    )
+    ap.add_argument(
+        "--intersection-strategy",
+        type=str,
+        default=INTERSECTION_STRATEGY_SET,
+        choices=[INTERSECTION_STRATEGY_SET, INTERSECTION_STRATEGY_LIST, INTERSECTION_STRATEGY_SET_EARLY],
+        help=(
+            "Intersection strategy for multi-parent requirements: "
+            f"{INTERSECTION_STRATEGY_SET} (set-based, default), "
+            f"{INTERSECTION_STRATEGY_LIST} (list-based K-way intersection)"
+        ),
+    )
+    ap.add_argument(
+        "--edge-struct-cache-cap",
+        type=int,
+        default=20_000,
+        help="Max number of edges to cache in per-edge structural allowed_set cache (default 20000, 0 disables).",
+    )
+    ap.add_argument(
+        "--cache-intersections",
+        action="store_true",
+        help="Enable per-identifier structural intersection cache (multi-layer caching).",
+    )
+    ap.add_argument(
+        "--identifier-struct-cache-cap",
+        type=int,
+        default=20_000,
+        help="Max number of identifier+parents combinations to cache in structural intersection cache (default 20000, 0 disables).",
+    )
+    ap.add_argument(
+        "--max-rss-delta-gb",
+        type=float,
+        default=None,
+        metavar="GB",
+        help="Abort resolution when process RSS increases by more than this many GB (e.g. 6). Failure reason is recorded as too_large; script sleeps 1s then continues. Requires psutil.",
+    )
+    ap.add_argument(
+        "--memory-grace-seconds",
+        type=float,
+        default=120.0,
+        help="When --max-rss-delta-gb is set: do not check memory for this many seconds after each resolution start. Default: 120.",
+    )
+    ap.add_argument(
+        "--memory-poll-interval-seconds",
+        type=float,
+        default=3.0,
+        help="When --max-rss-delta-gb is set: poll RSS at most this often (seconds) after the grace period. Default: 3.",
+    )
+    ap.add_argument(
+        "--group-by-name-id",
+        action="store_true",
+        help=(
+            "When set, reorder nodes within each frontier by grouping them by name_id and "
+            "sorting each group by effective time cutoff t_eff=max(root_time,node_time[node]) "
+            "descending (grouped-order uses each group's max t_eff). Default: disabled."
+        ),
+    )
+    ap.add_argument(
+        "--disable-negative-cache",
+        action="store_true",
+        help="Disable negative failure cache. Default behavior keeps it enabled.",
     )
 
     return ap.parse_args()
@@ -256,7 +330,7 @@ def group_nodes_by_frontier(
 
 
 def load_frontiers_from_mongodb(
-    pypi_db: Any,
+    db: Any,
     collection_name: str,
     root_id: int,
 ) -> Tuple[Dict[int, int], Dict[int, List[int]]]:
@@ -268,7 +342,7 @@ def load_frontiers_from_mongodb(
         - frontier_map: Dict[node_id -> frontier_number]
         - frontiers: Dict[frontier_number -> sorted list of node_ids]
     """
-    coll = pypi_db[collection_name]
+    coll = db[collection_name]
     
     # Verify collection exists
     count = coll.count_documents({})
@@ -308,6 +382,37 @@ def load_frontiers_from_mongodb(
     
     print(f"[frontiers] Loaded {len(frontier_map):,} nodes from {len(frontiers)} frontiers")
     return frontier_map, dict(frontiers)
+
+
+def load_frontiers_with_fallback(
+    frontiers_db: Any,
+    pypi_db: Any,
+    collection_name: str,
+    root_id: int,
+) -> Tuple[Dict[int, int], Dict[int, List[int]], str]:
+    """
+    Load frontiers with fallback order:
+      1) frontiers DB
+      2) pypi_dump DB
+
+    Returns:
+      (frontier_map, frontiers, source_db_name)
+    """
+    db_attempts = [("frontiers", frontiers_db), ("pypi_dump", pypi_db)]
+    errors: List[str] = []
+    for db_label, db in db_attempts:
+        try:
+            frontier_map, frontiers = load_frontiers_from_mongodb(
+                db, collection_name, root_id
+            )
+            return frontier_map, frontiers, db_label
+        except Exception as exc:
+            errors.append(f"{db_label}: {exc}")
+
+    raise RuntimeError(
+        f"Unable to load frontiers collection {collection_name!r} from either DB. "
+        + "; ".join(errors)
+    )
 
 
 def _should_clear_cache(
@@ -462,6 +567,7 @@ def run() -> None:
 
     client = MongoClient(args.mongo_uri)
     pypi_db = client[args.pypi_db]
+    frontiers_db = client[args.frontiers_db]
     sub_db = client[args.subgraphs_db]
 
     subgraph_name = args.subgraph
@@ -482,6 +588,7 @@ def run() -> None:
         chunk_cache_cap=args.chunk_cache_cap,
         header_cache_cap=args.header_cache_cap,
         chunk_cache_size_threshold=args.chunk_cache_size_threshold,
+        chunk_large_cache_cap=args.chunk_large_cache_cap,
     )
     name_to_id = {v: k for k, v in ctx.name_id_to_name.items()}
     root_name_id = name_to_id.get(root_pkg_canon)
@@ -499,20 +606,23 @@ def run() -> None:
     else:
         frontiers_collection_name = f"{subgraph_name}_{bit_index}_frontiers"
     
-    # Try to load frontiers from MongoDB, otherwise build them from subgraph
+    # Try to load frontiers from MongoDB (frontiers DB, then pypi_dump), otherwise build from subgraph
     frontier_map: Dict[int, int] = {}
     frontiers: Dict[int, List[int]] = {}
     nodes: Set[int] = set()
 
     try:
-        frontier_map, frontiers = load_frontiers_from_mongodb(
-            pypi_db, frontiers_collection_name, root_id
+        frontier_map, frontiers, source_db = load_frontiers_with_fallback(
+            frontiers_db=frontiers_db,
+            pypi_db=pypi_db,
+            collection_name=frontiers_collection_name,
+            root_id=root_id,
         )
         nodes = set(frontier_map.keys())
-        print(f"[subgraph] Loaded {len(nodes):,} nodes from frontiers collection")
+        print(f"[subgraph] Loaded {len(nodes):,} nodes from frontiers collection in DB {source_db}")
     except (RuntimeError, Exception) as e:
-        # Collection doesn't exist or error loading - build frontiers from subgraph
-        print(f"[frontiers] Could not load from collection: {e}")
+        # Collection doesn't exist in either DB or error loading - build frontiers from subgraph
+        print(f"[frontiers] Could not load from frontiers/pypi_dump DBs: {e}")
         print("[frontiers] Building frontiers from scratch ...")
         print("[subgraph] Collecting nodes ...")
         nodes = collect_subgraph_nodes_for_bit(
@@ -545,7 +655,11 @@ def run() -> None:
         print(f"[debug] Resolved trees will be written to {trees_dir!r}")
 
     # Negative cache scope: only cache failures for nodes in this subgraph
-    runner = ResolutionRunner(ctx, subgraph_nodes=nodes)
+    runner = ResolutionRunner(
+        ctx,
+        subgraph_nodes=nodes,
+        disable_cache=args.disable_negative_cache,
+    )
 
     num_resolved = 0
     num_resolved_reached = 0   # resolved and depth >= 0 (root in dep tree)
@@ -578,6 +692,37 @@ def run() -> None:
             frontier_nodes = frontiers[frontier_num]
             print(f"[frontiers] Processing frontier {frontier_num} ({len(frontier_nodes):,} nodes) ...")
 
+            if args.group_by_name_id:
+                # Hybrid ordering:
+                #   1) group by name_id
+                #   2) sort inside each name_id group by t_eff desc
+                #   3) process groups by descending their max t_eff
+                name_to_nodes: Dict[int, List[int]] = defaultdict(list)
+                for nid in frontier_nodes:
+                    if nid < len(ctx.node_name_id):
+                        name_id = int(ctx.node_name_id[nid])
+                    else:
+                        name_id = -1
+                    name_to_nodes[name_id].append(nid)
+
+                def t_eff(nid: int) -> int:
+                    nt = ctx.node_time[nid] if nid < len(ctx.node_time) else None
+                    if nt is None:
+                        return -1
+                    return max(int(nt), root_time)
+
+                grouped: List[Tuple[int, int, List[int]]] = []
+                for name_id, nodes in name_to_nodes.items():
+                    nodes_sorted = sorted(nodes, key=t_eff, reverse=True)
+                    group_max = t_eff(nodes_sorted[0]) if nodes_sorted else -1
+                    grouped.append((group_max, name_id, nodes_sorted))
+
+                # Highest t_eff first; tie-break by name_id for determinism.
+                grouped.sort(key=lambda x: (-x[0], x[1]))
+                frontier_nodes = []
+                for _group_max, _name_id, nodes_sorted in grouped:
+                    frontier_nodes.extend(nodes_sorted)
+
             for node_id in tqdm(frontier_nodes, desc=f"Frontier {frontier_num}"):
                 total_node_count += 1
                 
@@ -593,6 +738,9 @@ def run() -> None:
                 else:
                     t_cutoff = max(int(nt), root_time)
                     try:
+                        max_rss_delta = None
+                        if args.max_rss_delta_gb is not None:
+                            max_rss_delta = int(args.max_rss_delta_gb * (1024 ** 3))
                         resolved, depth, tree, stats = runner.resolve(
                             node_id=node_id,
                             root_node_id=root_id,
@@ -601,7 +749,25 @@ def run() -> None:
                             debug=args.debug,
                             preference_strategy=args.preference_strategy,
                             max_rounds=args.max_rounds,
+                            intersection_strategy=args.intersection_strategy,
+                            edge_struct_cache_cap=args.edge_struct_cache_cap,
+                            cache_intersections=args.cache_intersections,
+                            identifier_struct_cache_cap=args.identifier_struct_cache_cap,
+                            max_rss_delta=max_rss_delta,
+                            memory_grace_seconds=args.memory_grace_seconds,
+                            memory_poll_interval_seconds=args.memory_poll_interval_seconds,
                         )
+                    except RecursionError:
+                        # resolvelib's _has_route_to_root can hit recursion limit on deep/cyclic criteria graph
+                        resolved = False
+                        depth = -1
+                        tree = None
+                        stats = {
+                            "failure_reason": "too_deep",
+                            "rounds": 0,
+                            "conflicts": 0,
+                            "cache_hits": 0,
+                        }
                     except ResolverException:
                         # Handle resolver exceptions (InconsistentCandidate, etc.)
                         resolved = False
@@ -614,10 +780,14 @@ def run() -> None:
                             "cache_hits": 0,
                         }
 
+                    depth_out: Any = ""
+                    if resolved:
+                        depth_out = depth if depth >= 0 else -1
+
                     row_buffer.append([
                         node_id,
                         resolved,
-                        depth if depth >= 0 else "",
+                        depth_out,
                         stats.get("failure_reason", ""),
                         stats.get("rounds", 0),
                         stats.get("conflicts", 0),
@@ -636,6 +806,9 @@ def run() -> None:
                                 json.dump(tree, tf, indent=0)
                     else:
                         num_not_resolved += 1
+
+                    if stats.get("failure_reason") == "too_large":
+                        time.sleep(1)
 
                 # Flush batch when buffer is full
                 if len(row_buffer) >= batch_size:
