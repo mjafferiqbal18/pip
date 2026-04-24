@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import time as _time_module
 from collections import deque
-from typing import Any, Collection, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 
 from pipstyle.loader import ResolutionContext, load_context
 from pipstyle.profiling import ResolutionProfile
@@ -104,14 +104,29 @@ class CacheHitCounter:
 class ProfilingReporter(BaseReporter[Requirement, Candidate, int]):
     """Reporter that tracks resolution statistics and optional profile (criteria/mapping sizes)."""
 
-    def __init__(self, profile: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        profile: Optional[Any] = None,
+        trace_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    ) -> None:
         self.rounds: int = 0
         self.conflicts: int = 0
         self._profile = profile
+        self._trace_callback = trace_callback
+
+    def _emit_trace(self, event: str, payload: Dict[str, Any]) -> None:
+        cb = self._trace_callback
+        if cb is None:
+            return
+        try:
+            cb(event, payload)
+        except Exception:
+            return
 
     def starting_round(self, index: int) -> None:
         """Track number of rounds."""
         self.rounds = index + 1  # index is 0-based, rounds is 1-based
+        self._emit_trace("starting_round", {"index": int(index), "round": int(self.rounds)})
 
     def ending_round(self, index: int, state: Any) -> None:
         """Track criteria/mapping sizes when profiling."""
@@ -132,6 +147,7 @@ class ProfilingReporter(BaseReporter[Requirement, Candidate, int]):
     ) -> None:
         """Track number of conflict resolution attempts."""
         self.conflicts += 1
+        self._emit_trace("resolving_conflicts", {"count": int(self.conflicts)})
 
 
 class ResolutionRunner:
@@ -211,6 +227,7 @@ class ResolutionRunner:
         memory_poll_interval_seconds: float = 3.0,
         forced_pins: Optional[Dict[int, int]] = None,
         capture_reuse_snapshot: bool = False,
+        trace_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Tuple[bool, int, Optional[Dict[str, Any]], Dict[str, Any]]:
         """
         Run dependency resolution for node_id with root_node_id pinned.
@@ -240,6 +257,19 @@ class ResolutionRunner:
             "cache_hits": 0,
             "root_name_id_seen": False,
         }
+        if trace_callback is not None:
+            try:
+                trace_callback(
+                    "resolve_start",
+                    {
+                        "node_id": int(node_id),
+                        "root_node_id": int(root_node_id),
+                        "root_name_id": int(root_name_id),
+                        "time": int(time) if time is not None else None,
+                    },
+                )
+            except Exception:
+                pass
 
         ctx = self._ctx
         if time is None:
@@ -329,8 +359,9 @@ class ResolutionRunner:
             cache_intersections=cache_intersections,
             identifier_struct_cache_cap=identifier_struct_cache_cap,
             forced_pins=forced_pins,
+            trace_callback=trace_callback,
         )
-        reporter = ProfilingReporter(profile=profile)
+        reporter = ProfilingReporter(profile=profile, trace_callback=trace_callback)
         resolver = Resolver(provider, reporter, timers=profile)
         root_requirement = Requirement(name_id=start_name_id, parent=None)
 
@@ -347,6 +378,8 @@ class ResolutionRunner:
                 stats["conflicts"] = reporter.conflicts
                 stats["cache_hits"] = cache_hit_counter.count
                 stats["failure_reason"] = "success"
+                if trace_callback is not None:
+                    trace_callback("resolve_success", {"rounds": int(reporter.rounds), "conflicts": int(reporter.conflicts)})
             except ResolutionImpossible:
                 stats["rounds"] = reporter.rounds
                 stats["conflicts"] = reporter.conflicts
@@ -357,6 +390,8 @@ class ResolutionRunner:
                 self._update_failure_cache(node_id, time)
                 if timers is not None:
                     stats["profile_timers"] = timers
+                if trace_callback is not None:
+                    trace_callback("resolve_failure", {"failure_reason": "impossible"})
                 return False, -1, None, stats
             except ResolutionTooDeep:
                 stats["rounds"] = reporter.rounds
@@ -368,6 +403,8 @@ class ResolutionRunner:
                 self._update_failure_cache(node_id, time)
                 if timers is not None:
                     stats["profile_timers"] = timers
+                if trace_callback is not None:
+                    trace_callback("resolve_failure", {"failure_reason": "too_deep"})
                 return False, -1, None, stats
             except ResolutionAborted:
                 stats["rounds"] = reporter.rounds
@@ -386,6 +423,8 @@ class ResolutionRunner:
                     header_len = len(ctx.header_lru) if ctx.header_lru is not None else None
                     timers.set_memory_after(rss_bytes=rss_after, chunk_cache_len=chunk_len, header_cache_len=header_len)
                     stats["profile_timers"] = timers
+                if trace_callback is not None:
+                    trace_callback("resolve_failure", {"failure_reason": "too_large"})
                 return False, -1, None, stats
 
             mapping = result.mapping
@@ -406,6 +445,16 @@ class ResolutionRunner:
                 }
             if timers is not None:
                 stats["profile_timers"] = timers
+            if trace_callback is not None:
+                trace_callback(
+                    "resolve_end",
+                    {
+                        "resolved": True,
+                        "depth": int(depth),
+                        "failure_reason": str(stats.get("failure_reason", "")),
+                        "root_name_id_seen": bool(stats.get("root_name_id_seen", False)),
+                    },
+                )
             return True, depth, tree, stats
         finally:
             if timers is not None and stats.get("failure_reason") != "too_large":

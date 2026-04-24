@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import bisect
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from pipstyle.chunks import edge_exists_upto_t, iter_candidates_newest_first
 from pipstyle.loader import ResolutionContext
@@ -60,6 +60,7 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         cache_intersections: bool = False,
         identifier_struct_cache_cap: int = 20_000,
         forced_pins: Optional[Dict[int, int]] = None,
+        trace_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ):
         self._ctx = ctx
         self._start_node_id = start_node_id
@@ -96,6 +97,17 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         self._forced_pins: Dict[int, int] = dict(forced_pins) if forced_pins else {}
         # Set True when find_matches is invoked for root_name_id with at least one requirement.
         self._root_name_id_seen: bool = False
+        self._trace_callback = trace_callback
+
+    def _emit_trace(self, event: str, payload: Dict[str, Any]) -> None:
+        cb = self._trace_callback
+        if cb is None:
+            return
+        try:
+            cb(event, payload)
+        except Exception:
+            # Tracing must never affect resolution behavior.
+            return
 
     def set_state(self, state: Any) -> None:
         """Optional hook: store current resolution state for Python mask filtering."""
@@ -282,6 +294,17 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
         reqs = list(req_iter)
         if name_id == self._root_name_id and reqs:
             self._root_name_id_seen = True
+        self._emit_trace(
+            "requirement_queried",
+            {
+                "identifier": int(identifier),
+                "name_id": int(name_id),
+                "parent_node_ids": [
+                    int(r.parent.node_id) for r in reqs if r.parent is not None
+                ],
+                "requirement_count": len(reqs),
+            },
+        )
         incompat_set: Set[int] = set()
         inc_iter = incompatibilities.get(name_id)
         if inc_iter is not None:
@@ -408,6 +431,15 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
             valid.append(nid)
 
         valid.sort(key=lambda n: node_time[n] if n < len(node_time) and node_time[n] is not None else 0, reverse=True)
+        self._emit_trace(
+            "candidates_computed",
+            {
+                "identifier": int(identifier),
+                "name_id": int(name_id),
+                "candidate_count": len(valid),
+                "candidate_node_ids": [int(nid) for nid in valid],
+            },
+        )
         
         if self._timers is not None:
             self._timers.record_find_matches_call(len(allowed), len(valid))
@@ -463,6 +495,14 @@ class DBProvider(AbstractProvider[Requirement, Candidate, int]):
 
     def get_dependencies(self, candidate: Candidate) -> List[Requirement]:
         dep_name_ids = self._ctx.get_dep_name_ids(candidate.node_id)
+        self._emit_trace(
+            "deps_introduced",
+            {
+                "candidate_node_id": int(candidate.node_id),
+                "candidate_name_id": int(candidate.name_id),
+                "dep_name_ids": [int(dep_name_id) for dep_name_id in dep_name_ids],
+            },
+        )
         return [Requirement(name_id=dep_name_id, parent=candidate) for dep_name_id in dep_name_ids]
 
     def get_preference(
